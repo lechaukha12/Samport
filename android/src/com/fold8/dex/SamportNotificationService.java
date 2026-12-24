@@ -12,24 +12,34 @@ import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.util.Base64;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
+import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Real-time Notification Sync Listener for Samport Continuity Suite.
- * Automatically authorized by Fold8DeXDaemon (UID 2000) via:
- * `cmd notification allow_listener com.fold8.dex/com.fold8.dex.SamportNotificationService`
+ * Notifications are NEVER broadcast in plaintext to the LAN; they are pushed strictly to the
+ * local Fold8DeXDaemon (127.0.0.1), which delivers them encrypted (AES-256-GCM) to the paired PC
+ * and queues them for authenticated USB/Wi-Fi Continuity polling.
  */
 public final class SamportNotificationService extends NotificationListenerService {
 
     private final ConcurrentHashMap<String, Long> recentSigs = new ConcurrentHashMap<>();
     private final Set<String> uploadedIconPkgs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final ExecutorService pushExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "SamportNotifPush");
+        t.setDaemon(true);
+        return t;
+    });
 
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
@@ -75,18 +85,23 @@ public final class SamportNotificationService extends NotificationListenerServic
             }
 
             String appLabel = resolveAppLabel(pkg);
-
             final String payload = b64(appLabel) + ":" + b64(title) + ":" + b64(text) + "::" + b64(pkg);
-            new Thread(() -> {
-                ensureAppIconUploadedToDaemon(pkg);
-                DeXController.sendLocalDaemonCommand("PUSH_NOTIF:" + payload, 600);
-                DeXController.sendUdpToMac(getApplicationContext(), "FOLD8_NOTIF:" + payload);
-            }, "SamportNotifPush").start();
+            pushExecutor.execute(() -> {
+                if (!uploadedIconPkgs.contains(pkg)) {
+                    ensureAppIconUploadedToDaemon(pkg);
+                }
+                String resp = DeXController.sendLocalDaemonCommand(getApplicationContext(), "PUSH_NOTIF:" + payload, 800);
+                // If daemon restarted or evicted its icon cache, it replies OK:NOTIF_QUEUED:NEED_ICON
+                if (resp != null && resp.contains("NEED_ICON")) {
+                    uploadedIconPkgs.remove(pkg);
+                    ensureAppIconUploadedToDaemon(pkg);
+                }
+            });
         } catch (Throwable ignored) {}
     }
 
     private void ensureAppIconUploadedToDaemon(String pkg) {
-        if (pkg == null || pkg.isEmpty() || uploadedIconPkgs.contains(pkg)) return;
+        if (pkg == null || pkg.isEmpty()) return;
         try {
             PackageManager pm = getPackageManager();
             Drawable d = pm.getApplicationIcon(pkg);
@@ -103,21 +118,41 @@ public final class SamportNotificationService extends NotificationListenerServic
             }
             ByteArrayOutputStream bos = new ByteArrayOutputStream(4096);
             bmp.compress(Bitmap.CompressFormat.PNG, 90, bos);
+            if (!(d instanceof BitmapDrawable) || ((BitmapDrawable) d).getBitmap() != bmp) {
+                bmp.recycle();
+            }
             byte[] pngBytes = bos.toByteArray();
             if (pngBytes.length < 32 || pngBytes.length > 256 * 1024) return;
 
             byte[] pkgBytes = pkg.getBytes(StandardCharsets.UTF_8);
+            byte[] key = DeXController.getPairKey(getApplicationContext());
             try (Socket sock = new Socket()) {
-                sock.connect(new InetSocketAddress("127.0.0.1", 7240), 600);
-                sock.setSoTimeout(1000);
+                sock.connect(new InetSocketAddress("127.0.0.1", 7240), 700);
+                sock.setSoTimeout(1500);
                 DataOutputStream dos = new DataOutputStream(sock.getOutputStream());
-                dos.writeBytes("SICO");
+                if (key != null) {
+                    long tsSec = System.currentTimeMillis() / 1000L;
+                    byte[] nonce = SamportCrypto.randomBytes(16);
+                    byte[] magic = "SICO".getBytes(StandardCharsets.UTF_8);
+                    byte[] hmac = SamportCrypto.computeTcpAuthHmac(key, tsSec, nonce, magic, null);
+                    dos.writeBytes("AUT2");
+                    dos.writeLong(tsSec);
+                    dos.write(nonce);
+                    dos.write(magic);
+                    dos.write(hmac);
+                } else {
+                    dos.writeBytes("SICO");
+                }
                 dos.writeInt(pkgBytes.length);
                 dos.write(pkgBytes);
                 dos.writeInt(pngBytes.length);
                 dos.write(pngBytes);
                 dos.flush();
-                uploadedIconPkgs.add(pkg);
+                BufferedReader br = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+                String ack = br.readLine();
+                if (ack != null && ack.startsWith("OK:ICON")) {
+                    uploadedIconPkgs.add(pkg);
+                }
             }
         } catch (Throwable ignored) {}
     }
@@ -137,5 +172,11 @@ public final class SamportNotificationService extends NotificationListenerServic
     private static String b64(String s) {
         if (s == null || s.isEmpty()) return "";
         return Base64.encodeToString(s.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+    }
+
+    @Override
+    public void onDestroy() {
+        pushExecutor.shutdownNow();
+        super.onDestroy();
     }
 }

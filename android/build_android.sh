@@ -3,12 +3,66 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-SDK="${ANDROID_SDK_ROOT:-/opt/homebrew/share/android-commandlinetools}"
-if [ ! -d "$SDK/build-tools/35.0.0" ] && [ -d "/opt/homebrew/share/android-commandlinetools/build-tools/35.0.0" ]; then
-  SDK="/opt/homebrew/share/android-commandlinetools"
+
+# Auto-detect JDK if default javac is missing or is macOS's unconfigured stub
+if ! javac -version >/dev/null 2>&1; then
+  for candidate in \
+    "${JAVA_HOME:-}" \
+    /opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home \
+    /opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
+    /opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home \
+    /usr/local/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home \
+    /usr/local/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
+    /opt/homebrew/Cellar/openjdk@21/*/libexec/openjdk.jdk/Contents/Home \
+    /opt/homebrew/Cellar/openjdk@17/*/libexec/openjdk.jdk/Contents/Home; do
+    if [ -n "$candidate" ] && [ -x "$candidate/bin/javac" ]; then
+      export JAVA_HOME="$candidate"
+      export PATH="$JAVA_HOME/bin:$PATH"
+      break
+    fi
+  done
 fi
+
+if ! javac -version >/dev/null 2>&1; then
+  echo "[!] Error: JDK 11+ (javac) not found. Set JAVA_HOME or install OpenJDK 21." >&2
+  exit 1
+fi
+
+# Auto-detect Android SDK
+SDK=""
+for candidate in \
+  "${ANDROID_SDK_ROOT:-}" \
+  "${ANDROID_HOME:-}" \
+  "/opt/homebrew/share/android-commandlinetools" \
+  "$HOME/Library/Android/sdk" \
+  "$HOME/Android/Sdk" \
+  "/usr/local/lib/android/sdk"; do
+  if [ -n "$candidate" ] && [ -d "$candidate/platforms" ] && [ -d "$candidate/build-tools" ]; then
+    SDK="$candidate"
+    break
+  fi
+done
+
+if [ -z "$SDK" ]; then
+  echo "[!] Error: Android SDK not found. Set ANDROID_SDK_ROOT or ANDROID_HOME." >&2
+  exit 1
+fi
+
 BT="$SDK/build-tools/35.0.0"
+if [ ! -d "$BT" ]; then
+  BT="$(ls -d "$SDK/build-tools/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+fi
 ANDROID_JAR="$SDK/platforms/android-35/android.jar"
+if [ ! -f "$ANDROID_JAR" ]; then
+  ANDROID_JAR="$(ls -d "$SDK/platforms/android-"*/android.jar 2>/dev/null | sort -V | tail -n 1 || true)"
+fi
+
+if [ ! -x "$BT/aapt2" ] || [ ! -f "$ANDROID_JAR" ]; then
+  echo "[!] Error: Android build-tools or android.jar not found under $SDK." >&2
+  echo "    Install build-tools;35.0.0 and platforms;android-35 via sdkmanager." >&2
+  exit 1
+fi
+
 BUILD_DIR="$SCRIPT_DIR/build"
 DIST_DIR="$REPO_ROOT/dist"
 
@@ -42,24 +96,29 @@ rm -f "$DIST_DIR/fold8-dex-daemon.jar"
 "$BT/zipalign" -f -p 4 "$BUILD_DIR/unaligned.apk" "$BUILD_DIR/aligned.apk"
 
 KEYSTORE="${SAMPORT_KEYSTORE:-$SCRIPT_DIR/samport-debug.keystore}"
+KEY_ALIAS="${SAMPORT_KEY_ALIAS:-fold8dex}"
+STORE_PASS="${SAMPORT_KEYSTORE_PASS:-fold8dex123}"
+KEY_PASS="${SAMPORT_KEY_PASS:-$STORE_PASS}"
+
 if [ ! -f "$KEYSTORE" ]; then
   keytool -genkeypair -v \
     -keystore "$KEYSTORE" \
-    -alias fold8dex \
+    -alias "$KEY_ALIAS" \
     -keyalg RSA \
     -keysize 2048 \
     -validity 10000 \
-    -storepass fold8dex123 \
-    -keypass fold8dex123 \
+    -storepass "$STORE_PASS" \
+    -keypass "$KEY_PASS" \
     -dname "CN=Samport, OU=Mobile, O=Samport, L=HCMC, S=VN, C=VN"
 fi
 
 "$BT/apksigner" sign \
   --ks "$KEYSTORE" \
-  --ks-key-alias fold8dex \
-  --ks-pass pass:fold8dex123 \
-  --key-pass pass:fold8dex123 \
+  --ks-key-alias "$KEY_ALIAS" \
+  --ks-pass "pass:$STORE_PASS" \
+  --key-pass "pass:$KEY_PASS" \
   --out "$DIST_DIR/Samport.apk" \
   "$BUILD_DIR/aligned.apk"
 
 echo "Built Android APK: $DIST_DIR/Samport.apk"
+echo "Built Android Daemon JAR: $DIST_DIR/fold8-dex-daemon.jar"

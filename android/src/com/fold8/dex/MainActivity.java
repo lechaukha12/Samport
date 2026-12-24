@@ -17,10 +17,12 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 /**
  * Minimalist iPhone-Mirroring-style Phone Ready UI:
  * - Only displays the DeX / Mirror mode toggle and a single Start / Stop button to make the phone ready
- *   to accept incoming remote connections from Mac / PC (never proactively initiates a remote session).
+ *   to accept incoming remote connections from paired Mac / PC.
  */
 public final class MainActivity extends Activity {
 
@@ -29,25 +31,29 @@ public final class MainActivity extends Activity {
     private TextView tabMirror;
     private Button btnStartStop;
     private volatile boolean isPreparing = false;
+    private volatile boolean isStopping = false;
     private volatile boolean daemonVerifiedAlive = false;
     private volatile String lastErrorMessage = "";
     private volatile int activeSessionMode = -1;
+    private final AtomicLong verifyGen = new AtomicLong(0);
 
     private final BroadcastReceiver stateReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            verifyDaemonAndRefreshAsync();
+            if (!isStopping && !isPreparing) {
+                verifyDaemonAndRefreshAsync();
+            }
         }
     };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        DeXController.getPairKey(this);
         DeXController.setRemoteWakeEnabled(this, true);
         buildUi();
         DeXBridgeService.startIfEnabled(this);
-        verifyDaemonAndRefreshAsync();
-        DeXController.logPhoneAction("UI", "MainActivity opened (ready="
+        DeXController.logPhoneAction(this, "UI", "MainActivity opened (ready="
                 + DeXController.isRemoteReady(this) + ", mode="
                 + (DeXController.getSelectedWfdMode(this) == 0 ? "Mirror" : "DeX") + ")");
     }
@@ -55,6 +61,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        DeXController.getPairKey(this);
         IntentFilter filter = new IntentFilter(DeXBridgeService.ACTION_STATE_UPDATED);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(stateReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
@@ -119,7 +126,6 @@ public final class MainActivity extends Activity {
         tvStatus.setPadding(0, dp(8), 0, dp(24));
         root.addView(tvStatus);
 
-        // Single Mode Toggle: DeX | Mirror
         LinearLayout modePill = new LinearLayout(this);
         modePill.setOrientation(LinearLayout.HORIZONTAL);
         modePill.setGravity(Gravity.CENTER);
@@ -147,7 +153,6 @@ public final class MainActivity extends Activity {
         modePill.addView(tabMirror, tabLp);
         root.addView(modePill, pillLp);
 
-        // Single Ready Toggle Button: Start / Stop (Passive — waits for Computer to connect)
         btnStartStop = new Button(this);
         btnStartStop.setAllCaps(false);
         btnStartStop.setTextColor(Color.WHITE);
@@ -166,50 +171,60 @@ public final class MainActivity extends Activity {
     }
 
     private void verifyDaemonAndRefreshAsync() {
+        final long myGen = verifyGen.incrementAndGet();
+        final Context appCtx = getApplicationContext();
         new Thread(() -> {
-            String resp = DeXController.sendLocalDaemonCommand("GET_REMOTE_CONFIG", 800);
+            String resp = DeXController.sendLocalDaemonCommand(appCtx, "GET_REMOTE_CONFIG", 1200);
+            if (verifyGen.get() != myGen || isPreparing || isStopping) return;
+
             if (resp != null && resp.startsWith("REMOTE_CONFIG:")) {
                 daemonVerifiedAlive = true;
                 lastErrorMessage = "";
                 String[] parts = resp.substring("REMOTE_CONFIG:".length()).trim().split(":");
                 if (parts.length >= 4 && "1".equals(parts[2].trim())) {
                     activeSessionMode = "0".equals(parts[3].trim()) ? 0 : 2;
-                    DeXController.setDeXMarkedActive(getApplicationContext(), true);
+                    DeXController.setDeXMarkedActive(appCtx, true);
                 } else {
                     activeSessionMode = -1;
-                    DeXController.setDeXMarkedActive(getApplicationContext(), false);
+                    DeXController.setDeXMarkedActive(appCtx, false);
                 }
-                // Keep daemon aligned with saved APK Ready + Mode if daemon just restarted
-                DeXController.syncRemoteConfigToDaemonSync(getApplicationContext());
+                // Only sync saved config if no bootstrap/start transition is running
+                if (!DeXController.isBootstrapInFlight() && !isPreparing && !isStopping) {
+                    DeXController.syncRemoteConfigToDaemonSync(appCtx);
+                }
             } else {
                 daemonVerifiedAlive = false;
                 activeSessionMode = -1;
-                DeXController.setDeXMarkedActive(getApplicationContext(), false);
+                DeXController.setDeXMarkedActive(appCtx, false);
             }
-            refreshUiState();
+            if (verifyGen.get() == myGen) {
+                refreshUiState();
+            }
         }, "SamportVerifyDaemon").start();
     }
 
     private void onModeSelected(int mode) {
-        if (isPreparing || DeXController.isDeXMarkedActive(this)) return;
+        if (isPreparing || isStopping || (DeXController.isDeXMarkedActive(this) && daemonVerifiedAlive)) return;
         int current = DeXController.getSelectedWfdMode(this);
         if (current == mode) return;
         DeXController.setSelectedWfdMode(this, mode);
         String modeName = (mode == 0) ? "Mirror" : "DeX";
-        DeXController.logPhoneAction("MODE", "Phone mode toggled to " + modeName
+        DeXController.logPhoneAction(this, "MODE", "Phone mode toggled to " + modeName
                 + " (ready=" + DeXController.isRemoteReady(this) + ")");
         DeXController.syncRemoteConfigToDaemon(this);
+        DeXBridgeService.refreshNotification(this);
         DeXBridgeService.notifyTileUpdate(this);
         refreshUiState();
     }
 
     private void onStartStopClicked() {
-        if (isPreparing) return;
+        if (isPreparing || isStopping) return;
         boolean currentlyReady = DeXController.isRemoteReady(this) && daemonVerifiedAlive;
         int mode = DeXController.getSelectedWfdMode(this);
 
         if (!currentlyReady) {
             isPreparing = true;
+            verifyGen.incrementAndGet();
             lastErrorMessage = "";
             refreshUiState();
             DeXController.ensureDaemonAndMarkReadyAsync(this, (readyVerified, needsUsbSetup, message) -> {
@@ -219,35 +234,46 @@ public final class MainActivity extends Activity {
                 refreshUiState();
             });
         } else {
-            // Stop being ready + terminate any active remote session cleanly
+            isStopping = true;
+            verifyGen.incrementAndGet();
             DeXController.setRemoteReady(this, false);
             DeXController.setDeXMarkedActive(this, false);
             activeSessionMode = -1;
             lastErrorMessage = "";
-            DeXController.logPhoneAction("READY", "User tapped Stop -> Phone NOT READY (stopping any active session)");
-            new Thread(() -> {
-                DeXController.sendLocalDaemonCommand("SET_REMOTE_CONFIG:0:" + mode, 1200);
-                DeXController.sendLocalDaemonCommand("STOP_WFD_DEX", 2500);
-                DeXController.sendUdpToMac(getApplicationContext(), "FOLD8_WFD_STOPPED");
-            }, "SamportStopReady").start();
-            DeXBridgeService.notifyTileUpdate(this);
+            DeXController.logPhoneAction(this, "READY", "User tapped Stop -> Phone NOT READY (stopping any active session)");
+            DeXBridgeService.refreshNotification(this);
             refreshUiState();
+
+            final Context appCtx = getApplicationContext();
+            new Thread(() -> {
+                try {
+                    DeXController.sendLocalDaemonCommand(appCtx, "SET_REMOTE_CONFIG:0:" + mode, 1200);
+                    DeXController.sendLocalDaemonCommand(appCtx, "STOP_WFD_DEX", 3000);
+                    DeXController.sendEncryptedUdpToMac(appCtx, "FOLD8_WFD_STOPPED", false);
+                } finally {
+                    isStopping = false;
+                    DeXBridgeService.refreshNotification(appCtx);
+                    DeXBridgeService.notifyTileUpdate(appCtx);
+                    refreshUiState();
+                }
+            }, "SamportStopReady").start();
         }
     }
 
     private void refreshUiState() {
         final boolean savedReady = DeXController.isRemoteReady(this);
         final boolean alive = daemonVerifiedAlive;
-        final boolean effectiveReady = savedReady && alive;
-        final boolean active = DeXController.isDeXMarkedActive(this) && alive;
+        final boolean effectiveReady = savedReady && alive && !isStopping;
+        final boolean active = DeXController.isDeXMarkedActive(this) && effectiveReady;
         final boolean preparing = isPreparing;
+        final boolean stopping = isStopping;
         final String errMsg = lastErrorMessage;
         final int wfdMode = DeXController.getSelectedWfdMode(this);
         final int liveMode = (active && activeSessionMode >= 0) ? activeSessionMode : wfdMode;
         final String modeLabel = (liveMode == 0) ? "Mirror" : "DeX";
         runOnUiThread(() -> {
-            btnStartStop.setEnabled(!preparing);
-            boolean modeLocked = preparing || active;
+            btnStartStop.setEnabled(!preparing && !stopping);
+            boolean modeLocked = preparing || stopping || active;
             tabDeX.setEnabled(!modeLocked);
             tabMirror.setEnabled(!modeLocked);
             tabDeX.setAlpha(modeLocked ? 0.55f : 1.0f);
@@ -269,6 +295,11 @@ public final class MainActivity extends Activity {
                 tvStatus.setText(DeXController.tr("Đang chuẩn bị dịch vụ...", "Preparing service..."));
                 tvStatus.setTextColor(Color.parseColor("#F59E0B"));
                 btnStartStop.setText(DeXController.tr("Đang kết nối...", "Starting..."));
+                btnStartStop.setBackground(roundedBg(Color.parseColor("#334155"), 28));
+            } else if (stopping) {
+                tvStatus.setText(DeXController.tr("Đang dừng phiên...", "Stopping..."));
+                tvStatus.setTextColor(Color.parseColor("#8B949E"));
+                btnStartStop.setText(DeXController.tr("Đang dừng...", "Stopping..."));
                 btnStartStop.setBackground(roundedBg(Color.parseColor("#334155"), 28));
             } else if (active && effectiveReady) {
                 tvStatus.setText(DeXController.tr(

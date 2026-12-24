@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.fold8.dex"
-    android:versionCode="7"
-    android:versionName="1.2">
+    android:versionCode="8"
+    android:versionName="1.2.1">
 
     <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="35" />
 
@@ -22,7 +22,7 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:usesCleartextTraffic="true">
 
         <activity
@@ -51,7 +51,7 @@
 
         <service
             android:name=".SamportNotificationService"
-            android:label="Samport Notification &amp; OTP Sync"
+            android:label="Samport Notification Sync"
             android:exported="true"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>

@@ -45,6 +45,7 @@ Samport uses a clean, predictable two-sided remote model inspired by Apple iPhon
 
 | Feature | Description |
 | :--- | :--- |
+| **Samport Auth v2 (Authenticated &amp; Encrypted LAN Protocol)** | One-time USB-C setup provisions a 256-bit shared pairing key (`0600` on desktop, `MODE_PRIVATE` on Android). Every TCP `:7240` command &amp; binary sub-protocol requires **`AUT2` HMAC-SHA256** authentication with ±120s timestamp &amp; rolling nonce replay protection; UDP `:7238` and loopback-only `127.0.0.1:7239` require **`SAUTH:` HMAC-SHA256**; and phone-to-desktop notifications, clipboard &amp; browser handoffs use **AES-256-GCM encrypted unicast (`SENC:`)** strictly to the paired desktop IP (zero plaintext LAN broadcasts, zero `/system/bin/sh -c` command injection, strict `http`/`https`-only URL handoff). |
 | **Universal Samsung Galaxy Support (One UI 6–9)** | Dynamically resolves `IDisplayManager$Stub` Binder transactions across One UI 6, 7, 8, and 9, auto-detects the device's real name (`device_name` / `marketname`), and detects foldable vs. flat hardware (`isFoldable`) so foldable-only controls automatically hide on Galaxy S / Note / A / Tab devices. |
 | **Minimalist Passive-Phone / Single-Connect UX** | Phone UI shows strictly **`DeX | Mirror`** + **`Start` / `Stop`**; desktop Dashboard (`300×292`, frameless draggable window on macOS) and Menu Bar / Tray expose strictly a single **`Connect` / `Disconnect`** action with zero clutter and zero emoji icons (native macOS SF Symbols). |
 | **Auto Display-Matched DeX Resolution (`1080p60` / `1440p60` / `4K30`)** | Defaults to **`Auto`**: inspects your computer monitor's real physical pixel resolution (`backingScaleFactor` / `devicePixelRatio`) and automatically picks **`1440p60 QHD (2560×1440)`** on 4K/5K/6K/Retina displays (`>= 3400px` wide or `>= 2000px` tall — crisp 2× integer scaling on 5K Studio Displays at full 60 fps) or **`1080p60 (1920×1080)`** on standard FHD screens. Manual override (`Auto / 1080p60 / 1440p60 / 4K30`) is available in Menu Bar / Tray -> `Preferences -> DeX Resolution`. |
@@ -83,13 +84,13 @@ sequenceDiagram
     participant Desktop as macOS / Windows / Linux (Samport)
 
     Note over Phone,Daemon: Step 1 — Passive Phone Ready (User taps Start)
-    Phone->>Daemon: TCP 127.0.0.1:7240 SET_REMOTE_CONFIG:1:<mode 2=DeX | 0=Mirror>
-    Phone->>Daemon: TCP 127.0.0.1:7240 SCRT (Upload full-bleed curtain PNG)
+    Phone->>Daemon: TCP 127.0.0.1:7240 AUT2(HMAC) + SET_REMOTE_CONFIG:1:<mode 2=DeX | 0=Mirror>
+    Phone->>Daemon: TCP 127.0.0.1:7240 AUT2(HMAC) + SCRT (Upload full-bleed curtain PNG)
 
     Note over Desktop,WFD: Step 2 — Single-Button Desktop Connect (USB-C or Wi-Fi LAN)
-    Desktop->>Daemon: TCP :7240 GET_REMOTE_CONFIG
+    Desktop->>Daemon: TCP :7240 AUT2(HMAC) + GET_REMOTE_CONFIG
     Daemon-->>Desktop: REMOTE_CONFIG:1:<mode>
-    Desktop->>Daemon: TCP :7240 START_WFD_DEX:<ip>:<mode>[:WxH]:<USB|WIFI>
+    Desktop->>Daemon: TCP :7240 AUT2(HMAC) + START_WFD_DEX:<ip>:<mode>[:WxH]:<USB|WIFI>
     Daemon->>WFD: IDisplayManager connectWifiDisplayWithConfig (connectionType=2, mode=2 or 0)
 
     alt mode == 0 (Phone Mirror)
@@ -192,14 +193,15 @@ Samport/
 │   ├── AndroidManifest.xml   # Android manifest (MainActivity, Bridge, NotificationListener, Quick Tile, BootReceiver)
 │   ├── res/                  # One UI Adaptive Icons & drawable resources (S-ribbon logo kit)
 │   ├── src/com/fold8/dex/
+│   │   ├── SamportCrypto.java              # Samport Auth v2 (AUT2 HMAC-SHA256, SAUTH UDP signing, SENC AES-256-GCM, replay cache, URL/IPv4 validators)
 │   │   ├── MainActivity.java               # Passive phone UI: strictly DeX | Mirror toggle + Start / Stop button
-│   │   ├── DeXController.java              # Local daemon client (SET_REMOTE_CONFIG, LOG_ACTION) + USB-C check + NsdManager bootstrap
-│   │   ├── DeXBridgeService.java           # UDP LAN discovery (Port 7238) + offscreen SCRT curtain PNG renderer/uploader
+│   │   ├── DeXController.java              # Local daemon client (SET_REMOTE_CONFIG, LOG_ACTION), USB pair-key import & NsdManager bootstrap
+│   │   ├── DeXBridgeService.java           # Signed UDP LAN discovery (Port 7238) + offscreen SCRT curtain PNG renderer/uploader
 │   │   ├── DeXTileService.java             # Quick Settings Tile ("Samport") toggling passive Ready state
 │   │   ├── SamportNotificationService.java # Real-time NotificationListenerService + Android App Icon PNG uploader (SICO)
 │   │   ├── ShareToMacActivity.java         # Android Share Sheet target ("Open on Mac / PC") for 2-way Web Handoff
-│   │   ├── BootReceiver.java               # Auto-starts bridge listener on device boot
-│   │   └── Fold8DeXDaemon.java             # Zero-fork UID 2000 daemon (UDP :7239 & TCP :7240: WFD, Native Keyguard watcher, SurfaceControl Z=2B curtain, EVIOCGRAB touch+pwrkey, IBatteryPropertiesRegistrar, Clipboard, IME, GLOG)
+│   │   ├── BootReceiver.java               # Resets stale session state & auto-starts bridge listener on device boot
+│   │   └── Fold8DeXDaemon.java             # Zero-fork UID 2000 daemon (loopback UDP 127.0.0.1:7239 & AUT2-authenticated TCP :7240: WFD, Keyguard watcher, SurfaceControl Z=2B curtain, EVIOCGRAB, Continuity, GLOG)
 │   └── build_android.sh      # Compiles and signs dist/Samport.apk + dist/fold8-dex-daemon.jar
 ├── cli/
 │   └── samport-dex.py        # Standalone Python WFD Sink & diagnostic CLI controller

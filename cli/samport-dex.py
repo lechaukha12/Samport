@@ -149,7 +149,7 @@ class Fold8DeXController:
                     if ":" in token:
                         k, v = token.split(":", 1)
                         meta[k] = v
-                transport = "wifi" if ":" in serial else "usb"
+                transport = "wifi" if (":" in serial or "._adb" in serial or "._tcp" in serial) else "usb"
                 devices.append({
                     "serial": serial,
                     "state": state,
@@ -302,33 +302,39 @@ class Fold8DeXController:
         }
 
     def cleanup(self) -> dict[str, Any]:
-        dev = self.ensure_device()
+        try:
+            dev = self.ensure_device()
+        except RuntimeError:
+            return {"serial": self.serial, "skipped": "device_disconnected"}
+
         saved_awake = None
-        if STATE_FILE.exists():
+        had_state_file = STATE_FILE.exists()
+        if had_state_file:
             try:
                 st = json.loads(STATE_FILE.read_text())
                 saved_awake = st.get("awake_before")
             except Exception:
                 pass
 
-        # Disconnect any active Wireless DeX / WFD session (IDisplayManager.disconnectWifiDisplay = 15)
+        # Disconnect any active Wireless DeX / WFD session
         self.shell("service call display 15", check=False)
         self.adb("forward", "--remove-all", check=False)
         self.adb("reverse", "--remove-all", check=False)
 
-        # Clean up any legacy overlay display if present
+        # Clean up any legacy overlay display if present; only restore stay_on_while_plugged_in if overlay mode saved it
         self.shell("settings", "delete", "global", "overlay_display_devices", check=False)
-        if saved_awake in (None, "null", ""):
-            self.shell("settings", "put", "global", "stay_on_while_plugged_in", "0", check=False)
-        else:
-            self.shell("settings", "put", "global", "stay_on_while_plugged_in", str(saved_awake), check=False)
+        if had_state_file:
+            if saved_awake in (None, "null", ""):
+                self.shell("settings", "put", "global", "stay_on_while_plugged_in", "0", check=False)
+            else:
+                self.shell("settings", "put", "global", "stay_on_while_plugged_in", str(saved_awake), check=False)
 
         for _ in range(15):
             if self.get_display_ids() == {"0"}:
                 break
             time.sleep(0.2)
 
-        if STATE_FILE.exists():
+        if had_state_file:
             try:
                 STATE_FILE.unlink()
             except OSError:
@@ -355,50 +361,65 @@ class Fold8DeXController:
         and/or records to record_path, with automatic UIBC touch unlock.
         """
         dev = self.ensure_device()
-        if use_wifi_lan:
-            phone_ip = self.get_wifi_ip()
-            if not phone_ip:
-                raise RuntimeError("Không tìm thấy IP Wi-Fi của Fold8 (swlan0/wlan0).")
-            self.adb("forward", "--remove-all", check=False)
-            self.adb("reverse", "--remove-all", check=False)
-            connect_host = phone_ip
-        else:
-            phone_ip = "127.0.0.1"
-            connect_host = "127.0.0.1"
-            self.adb("forward", "tcp:7236", "tcp:7236")
-            self.adb("reverse", "tcp:19000", "tcp:19000")
-
-        rtp_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        rtp_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        rtp_server.bind(("0.0.0.0", 19000))
-        rtp_server.listen(4)
-        rtp_server.settimeout(12.0)
-
-        self.trigger_wfd_dex(listen_ip=phone_ip)
-        time.sleep(0.75)
-
-        rtsp = socket.create_connection((connect_host, 7236), timeout=10.0)
-        reader = RtspReader(rtsp)
+        rtp_server: socket.socket | None = None
+        rtsp: socket.socket | None = None
         uibc_port: int | None = None
         session_id: str | None = None
         rtp_conn: socket.socket | None = None
         uibc_sock: socket.socket | None = None
         ffplay_proc: subprocess.Popen[bytes] | None = None
-        rec_file = open(record_path, "wb") if record_path else None
+        rec_file = None
         my_cseq = 1
         total_bytes = 0
         t_start = time.time()
-
+        phone_ip = "127.0.0.1"
         stop_flag = False
 
         def _on_sig(signum: int, _frame: Any) -> None:
             nonlocal stop_flag
             stop_flag = True
+            # Raise KeyboardInterrupt so blocking recv()/accept() unwind promptly (PEP 475)
+            raise KeyboardInterrupt()
 
-        signal.signal(signal.SIGINT, _on_sig)
-        signal.signal(signal.SIGTERM, _on_sig)
+        prev_sigint = signal.signal(signal.SIGINT, _on_sig)
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sig)
 
         try:
+            if use_wifi_lan:
+                phone_ip = self.get_wifi_ip() or ""
+                if not phone_ip:
+                    raise RuntimeError("Không tìm thấy IP Wi-Fi của thiết bị (swlan0/wlan0).")
+                self.adb("forward", "--remove-all", check=False)
+                self.adb("reverse", "--remove-all", check=False)
+                connect_host = phone_ip
+            else:
+                phone_ip = "127.0.0.1"
+                connect_host = "127.0.0.1"
+                self.adb("forward", "tcp:7236", "tcp:7236")
+                self.adb("reverse", "tcp:19000", "tcp:19000")
+
+            rtp_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            rtp_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            rtp_server.bind(("0.0.0.0", 19000))
+            rtp_server.listen(4)
+            rtp_server.settimeout(12.0)
+
+            self.trigger_wfd_dex(listen_ip=phone_ip)
+            time.sleep(0.55)
+
+            for attempt in range(8):
+                try:
+                    rtsp = socket.create_connection((connect_host, 7236), timeout=5.0)
+                    break
+                except OSError:
+                    if attempt == 7:
+                        raise
+                    time.sleep(0.35)
+            assert rtsp is not None
+            rtsp.settimeout(10.0)
+            reader = RtspReader(rtsp)
+            rec_file = open(record_path, "wb") if record_path else None
+
             while not stop_flag:
                 hdr, cseq, body = reader.recv_msg()
                 first_line = hdr.split("\r\n")[0]
@@ -463,7 +484,7 @@ class Fold8DeXController:
                                     "-flags", "low_delay",
                                     "-framedrop",
                                     "-strict", "experimental",
-                                    "-window_title", f"Galaxy Z Fold8 Wireless DeX ({'Wi-Fi LAN' if use_wifi_lan else 'USB WFD'})",
+                                    "-window_title", f"Samsung Wireless DeX ({'Wi-Fi LAN' if use_wifi_lan else 'USB WFD'})",
                                     "-i", "pipe:0",
                                 ],
                                 stdin=subprocess.PIPE,
@@ -473,23 +494,44 @@ class Fold8DeXController:
                         t_stream = time.time()
                         unlocked = False
                         rtsp.setblocking(False)
+                        ka_buf = reader.buf
+                        reader.buf = b""
                         assert rtp_conn is not None
                         while not stop_flag:
                             if time_limit and (time.time() - t_stream) >= time_limit:
                                 break
                             if ffplay_proc and ffplay_proc.poll() is not None:
                                 break
-                            # Check RTSP keep-alive GET_PARAMETER from Fold8
+                            # Non-destructive non-blocking RTSP keep-alive parser (handles split bodies & EOF)
                             try:
                                 chunk = rtsp.recv(4096)
-                                if chunk:
-                                    reader.buf += chunk
-                                    while b"\r\n\r\n" in reader.buf:
-                                        ka_hdr, ka_cseq, _ = reader.recv_msg()
-                                        if ka_hdr.startswith("GET_PARAMETER") or ka_hdr.startswith("SET_PARAMETER"):
-                                            rtsp.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {ka_cseq}\r\n\r\n".encode())
+                                if chunk == b"":
+                                    break
+                                ka_buf += chunk
                             except BlockingIOError:
                                 pass
+                            while b"\r\n\r\n" in ka_buf:
+                                hdr_idx = ka_buf.find(b"\r\n\r\n")
+                                hdr_str = ka_buf[:hdr_idx].decode("utf-8", errors="replace")
+                                ka_cseq = 1
+                                ka_len = 0
+                                for line in hdr_str.split("\r\n"):
+                                    low = line.lower()
+                                    if low.startswith("cseq:"):
+                                        ka_cseq = int(line.split(":", 1)[1].strip())
+                                    elif low.startswith("content-length:"):
+                                        ka_len = int(line.split(":", 1)[1].strip())
+                                total_need = hdr_idx + 4 + max(0, ka_len)
+                                if len(ka_buf) < total_need:
+                                    break
+                                ka_buf = ka_buf[total_need:]
+                                if hdr_str.startswith(("GET_PARAMETER", "SET_PARAMETER", "OPTIONS")):
+                                    rtsp.setblocking(True)
+                                    rtsp.settimeout(2.0)
+                                    try:
+                                        rtsp.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {ka_cseq}\r\n\r\n".encode())
+                                    finally:
+                                        rtsp.setblocking(False)
 
                             hdr2 = b""
                             try:
@@ -503,12 +545,21 @@ class Fold8DeXController:
                                     continue
                                 raise
                             pkt_len = struct.unpack(">H", hdr2)[0]
+                            if pkt_len < 12:
+                                continue
                             pkt = b""
                             while len(pkt) < pkt_len:
-                                part = rtp_conn.recv(pkt_len - len(pkt))
-                                if not part:
-                                    raise EOFError("RTP packet truncated")
-                                pkt += part
+                                try:
+                                    part = rtp_conn.recv(pkt_len - len(pkt))
+                                    if not part:
+                                        raise EOFError("RTP packet truncated")
+                                    pkt += part
+                                except TimeoutError:
+                                    if stop_flag:
+                                        break
+                                    continue
+                            if len(pkt) < pkt_len:
+                                break
                             ts_payload = pkt[12:]
                             total_bytes += len(ts_payload)
                             if rec_file:
@@ -524,17 +575,33 @@ class Fold8DeXController:
                                 uibc_sock.sendall(build_uibc_touch(1, 960, 540))
                                 unlocked = True
                         break
+        except KeyboardInterrupt:
+            pass
         finally:
+            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
             if rec_file:
                 rec_file.close()
-            if ffplay_proc and ffplay_proc.poll() is None:
-                ffplay_proc.terminate()
+            if ffplay_proc is not None:
+                if ffplay_proc.stdin:
+                    try:
+                        ffplay_proc.stdin.close()
+                    except Exception:
+                        pass
+                if ffplay_proc.poll() is None:
+                    ffplay_proc.terminate()
+                try:
+                    ffplay_proc.wait(timeout=3.0)
+                except Exception:
+                    ffplay_proc.kill()
             if uibc_sock:
                 uibc_sock.close()
             if rtp_conn:
                 rtp_conn.close()
-            rtp_server.close()
-            rtsp.close()
+            if rtp_server:
+                rtp_server.close()
+            if rtsp:
+                rtsp.close()
             self.cleanup()
 
         return {
@@ -583,6 +650,10 @@ class Fold8DeXController:
 
         if not created_ids:
             self.shell("settings", "delete", "global", "overlay_display_devices", check=False)
+            if awake_before in (None, "null", ""):
+                self.shell("settings", "put", "global", "stay_on_while_plugged_in", "0", check=False)
+            else:
+                self.shell("settings", "put", "global", "stay_on_while_plugged_in", str(awake_before), check=False)
             raise RuntimeError("Không tạo được màn hình ngoài ảo (external display) trên thiết bị.")
 
         display_id = sorted(created_ids, key=lambda x: int(x))[-1]
@@ -663,6 +734,7 @@ def main() -> int:
         elif args.action == "wireless":
             res = ctrl.enable_wireless_from_usb()
         elif args.action == "wfd-trigger":
+            ctrl.ensure_device()
             ip = args.listen_ip or ("127.0.0.1" if args.mode == "wfd-usb" else (ctrl.get_wifi_ip() or "127.0.0.1"))
             res = ctrl.trigger_wfd_dex(listen_ip=ip)
         elif args.action == "cleanup":

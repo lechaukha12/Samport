@@ -11,9 +11,14 @@ public final class BootReceiver extends BroadcastReceiver {
         String action = intent.getAction();
         if (Intent.ACTION_BOOT_COMPLETED.equals(action) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
             DeXController.setDeXMarkedActive(context, false);
+            if (Intent.ACTION_BOOT_COMPLETED.equals(action)) {
+                // Fold8DeXDaemon does not survive device reboot; clear Ready so Tile & Notification never claim Ready falsely.
+                DeXController.setRemoteReady(context, false);
+            }
             if (DeXController.isRemoteWakeEnabled(context)) {
                 DeXBridgeService.startIfEnabled(context);
             }
+            DeXBridgeService.notifyTileUpdate(context);
         }
     }
 }

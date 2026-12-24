@@ -1,4 +1,5 @@
 PySide6>=6.6.0
 av>=12.0.0
 numpy>=1.24.0
+cryptography>=42.0.0
 pyinstaller>=6.3.0

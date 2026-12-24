@@ -2,9 +2,246 @@ import AudioToolbox
 import AVFoundation
 import Cocoa
 import CoreMedia
+import CryptoKit
 import Foundation
+import Security
 import UserNotifications
 import VideoToolbox
+
+// MARK: - Samport Auth v2 Cryptography (HMAC-SHA256 + AES-256-GCM + Replay Protection)
+
+final class SamportCrypto {
+    static let shared = SamportCrypto()
+    static let tcpDomain = "SAMPORT-TCP-V2"
+    static let udpAuthDomain = "SAMPORT-UDP-V2"
+    static let udpEncAAD = "SAMPORT-UDP-ENC-V2"
+    static let maxClockSkewSec: Int64 = 120
+
+    private let lock = NSLock()
+    private var cachedKey: Data?
+    private var seenNonces = [String: TimeInterval]()
+
+    var keyFileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport.appendingPathComponent("Samport", isDirectory: true).appendingPathComponent("pair_key")
+    }
+
+    static func parseHexKey(_ hex: String) -> Data? {
+        let clean = hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard clean.count == 64 else { return nil }
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(32)
+        var idx = clean.startIndex
+        for _ in 0..<32 {
+            let next = clean.index(idx, offsetBy: 2)
+            guard let b = UInt8(clean[idx..<next], radix: 16) else { return nil }
+            bytes.append(b)
+            idx = next
+        }
+        return Data(bytes)
+    }
+
+    static func toHex(_ data: Data) -> String {
+        return data.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func randomBytes(_ count: Int) -> Data {
+        var bytes = [UInt8](repeating: 0, count: count)
+        let status = SecRandomCopyBytes(kSecRandomDefault, count, &bytes)
+        if status != errSecSuccess {
+            for i in 0..<count { bytes[i] = UInt8.random(in: 0...255) }
+        }
+        return Data(bytes)
+    }
+
+    func loadOrCreateKey() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        if let k = cachedKey, k.count == 32 { return k }
+        let url = keyFileURL
+        if let text = try? String(contentsOf: url, encoding: .utf8),
+           let parsed = SamportCrypto.parseHexKey(text) {
+            cachedKey = parsed
+            return parsed
+        }
+        let fresh = SamportCrypto.randomBytes(32)
+        saveKeyLocked(fresh)
+        return fresh
+    }
+
+    func setAndSaveKey(_ key: Data) {
+        guard key.count == 32 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        saveKeyLocked(key)
+    }
+
+    private func saveKeyLocked(_ key: Data) {
+        cachedKey = key
+        let url = keyFileURL
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let hex = SamportCrypto.toHex(key) + "\n"
+        try? hex.write(to: url, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    func keyHex() -> String {
+        return SamportCrypto.toHex(loadOrCreateKey())
+    }
+
+    private func checkTimestampAndRecordNonce(scope: String, tsSec: Int64, nonceId: String) -> Bool {
+        guard nonceId.count >= 8 else { return false }
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        guard abs(nowSec - tsSec) <= SamportCrypto.maxClockSkewSec else { return false }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let cacheKey = "\(scope):\(nonceId)"
+        lock.lock()
+        defer { lock.unlock() }
+        if seenNonces.count > 1024 {
+            seenNonces = seenNonces.filter { (nowUptime - $0.value) <= 180.0 }
+        }
+        if seenNonces[cacheKey] != nil {
+            return false
+        }
+        seenNonces[cacheKey] = nowUptime
+        return true
+    }
+
+    private func hmacSha256(key: Data, data: Data) -> Data {
+        let symKey = SymmetricKey(data: key)
+        let mac = HMAC<SHA256>.authenticationCode(for: data, using: symKey)
+        return Data(mac)
+    }
+
+    private func constantTimeEquals(_ a: Data, _ b: Data) -> Bool {
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count {
+            diff |= (a[i] ^ b[i])
+        }
+        return diff == 0
+    }
+
+    /// Builds binary TCP :7240 "AUT2" preamble matching Fold8DeXDaemon.java.
+    func buildTcpAuthPreamble(innerMagic: String, cmdBytes: [UInt8]? = nil) -> [UInt8]? {
+        let magicBytes = Array(innerMagic.utf8)
+        guard magicBytes.count == 4 else { return nil }
+        let key = loadOrCreateKey()
+        let tsSec = Int64(Date().timeIntervalSince1970)
+        let nonce = SamportCrypto.randomBytes(16)
+
+        var tsBE = tsSec.bigEndian
+        let tsData = withUnsafeBytes(of: &tsBE) { Data($0) }
+
+        var macInput = Data(SamportCrypto.tcpDomain.utf8)
+        macInput.append(tsData)
+        macInput.append(nonce)
+        macInput.append(contentsOf: magicBytes)
+        var cmdLenData = Data()
+        if let cmd = cmdBytes {
+            var lenBE = UInt32(cmd.count).bigEndian
+            cmdLenData = withUnsafeBytes(of: &lenBE) { Data($0) }
+            macInput.append(cmdLenData)
+            macInput.append(contentsOf: cmd)
+        }
+        let mac = hmacSha256(key: key, data: macInput)
+
+        var out = [UInt8]()
+        out.reserveCapacity(64 + (cmdBytes?.count ?? 0) + 4)
+        out.append(contentsOf: Array("AUT2".utf8))
+        out.append(contentsOf: tsData)
+        out.append(contentsOf: nonce)
+        out.append(contentsOf: magicBytes)
+        if let cmd = cmdBytes {
+            out.append(contentsOf: cmdLenData)
+            out.append(contentsOf: cmd)
+        }
+        out.append(contentsOf: mac)
+        return out
+    }
+
+    func signUdpText(_ payload: String) -> String {
+        let key = loadOrCreateKey()
+        let tsSec = Int64(Date().timeIntervalSince1970)
+        let nonceHex = SamportCrypto.toHex(SamportCrypto.randomBytes(8))
+        let canonical = "\(SamportCrypto.udpAuthDomain):\(tsSec):\(nonceHex):\(payload)"
+        let mac = hmacSha256(key: key, data: Data(canonical.utf8))
+        return "SAUTH:\(tsSec):\(nonceHex):\(SamportCrypto.toHex(mac)):\(payload)"
+    }
+
+    func verifyUdpText(_ raw: String, scope: String) -> String? {
+        guard raw.hasPrefix("SAUTH:") else { return nil }
+        let after = raw.dropFirst(6)
+        guard let i1 = after.firstIndex(of: ":") else { return nil }
+        let rest1 = after[after.index(after: i1)...]
+        guard let i2 = rest1.firstIndex(of: ":") else { return nil }
+        let rest2 = rest1[rest1.index(after: i2)...]
+        guard let i3 = rest2.firstIndex(of: ":") else { return nil }
+
+        guard let tsSec = Int64(after[..<i1]) else { return nil }
+        let nonceHex = String(rest1[..<i2])
+        let macHex = String(rest2[..<i3])
+        let payload = String(rest2[rest2.index(after: i3)...])
+
+        guard let providedMac = SamportCrypto.parseHexKey(macHex) else { return nil }
+        let key = loadOrCreateKey()
+        let canonical = "\(SamportCrypto.udpAuthDomain):\(tsSec):\(nonceHex):\(payload)"
+        let expectedMac = hmacSha256(key: key, data: Data(canonical.utf8))
+        guard constantTimeEquals(expectedMac, providedMac) else { return nil }
+        guard checkTimestampAndRecordNonce(scope: scope, tsSec: tsSec, nonceId: nonceHex) else { return nil }
+        return payload
+    }
+
+    func decryptUdpMessage(_ raw: String, scope: String) -> String? {
+        guard raw.hasPrefix("SENC:") else { return nil }
+        let b64 = String(raw.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let blob = Data(base64Encoded: b64), blob.count >= 12 + 16 + 1 else { return nil }
+        let ivData = blob.subdata(in: 0..<12)
+        let ctData = blob.subdata(in: 12..<(blob.count - 16))
+        let tagData = blob.subdata(in: (blob.count - 16)..<blob.count)
+        do {
+            let key = SymmetricKey(data: loadOrCreateKey())
+            let nonce = try AES.GCM.Nonce(data: ivData)
+            let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ctData, tag: tagData)
+            let plainData = try AES.GCM.open(box, using: key, authenticating: Data(SamportCrypto.udpEncAAD.utf8))
+            guard let plain = String(data: plainData, encoding: .utf8) else { return nil }
+            guard let c1 = plain.firstIndex(of: ":") else { return nil }
+            let after1 = plain[plain.index(after: c1)...]
+            guard let c2 = after1.firstIndex(of: ":") else { return nil }
+            guard let tsSec = Int64(plain[..<c1]) else { return nil }
+            let innerNonce = String(after1[..<c2])
+            let ivHex = SamportCrypto.toHex(ivData)
+            guard checkTimestampAndRecordNonce(scope: scope, tsSec: tsSec, nonceId: "\(ivHex)_\(innerNonce)") else { return nil }
+            return String(after1[after1.index(after: c2)...])
+        } catch {
+            return nil
+        }
+    }
+
+    static func isValidIPv4(_ ip: String) -> Bool {
+        var addr = in_addr()
+        return inet_pton(AF_INET, ip.trimmingCharacters(in: .whitespacesAndNewlines), &addr) == 1
+    }
+
+    static func isValidHttpUrl(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.count >= 10 && s.count <= 4096 else { return false }
+        for scalar in s.unicodeScalars {
+            if scalar.value <= 0x1F || scalar.value == 0x7F || CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                return false
+            }
+        }
+        guard let url = URL(string: s),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = url.host, !host.isEmpty else {
+            return false
+        }
+        return true
+    }
+}
 
 // MARK: - Persistent Rotating Action & Session Logger (~/Library/Logs/Samport/samport.log)
 
@@ -70,11 +307,15 @@ final class SamportLogger {
 
 // MARK: - POSIX Socket Helpers
 
-private func createTCPListener(port: UInt16) -> Int32 {
+private func createTCPListener(port: UInt16, acceptTimeoutSec: Int = 12) -> Int32 {
     let fd = socket(AF_INET, SOCK_STREAM, 0)
     guard fd >= 0 else { return -1 }
     var yes: Int32 = 1
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+    if acceptTimeoutSec > 0 {
+        var tv = timeval(tv_sec: acceptTimeoutSec, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
     var addr = sockaddr_in()
     addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
     addr.sin_family = sa_family_t(AF_INET)
@@ -93,20 +334,23 @@ private func createTCPListener(port: UInt16) -> Int32 {
 }
 
 private func connectTCPSocket(host: String, port: UInt16, timeoutSec: Int = 8) -> Int32 {
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = port.bigEndian
+    guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else { return -1 }
+
     let fd = socket(AF_INET, SOCK_STREAM, 0)
     guard fd >= 0 else { return -1 }
     var tv = timeval(tv_sec: timeoutSec, tv_usec: 0)
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    // On macOS XNU/Darwin, TCP_CONNECTIONTIMEOUT (0x106) bounds connect() SYN retries (SO_SNDTIMEO does NOT).
+    var connTimeout = Int32(max(1, timeoutSec))
+    setsockopt(fd, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &connTimeout, socklen_t(MemoryLayout<Int32>.size))
     var yes: Int32 = 1
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
-
-    var addr = sockaddr_in()
-    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-    addr.sin_family = sa_family_t(AF_INET)
-    addr.sin_port = port.bigEndian
-    inet_pton(AF_INET, host, &addr.sin_addr)
 
     let res = withUnsafePointer(to: &addr) {
         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -139,9 +383,10 @@ private func sendAll(fd: Int32, bytes: [UInt8]) -> Bool {
     }
 }
 
-/// Reads exactly `count` bytes from `fd`, tolerating `SO_RCVTIMEO` (`EAGAIN`/`EWOULDBLOCK`) and `EINTR`
-/// without dropping the stream when the DeX screen is static.
-private func recvExact(fd: Int32, count: Int, isRunning: () -> Bool) -> [UInt8]? {
+/// Reads exactly `count` bytes from `fd`.
+/// Set `retryOnTimeout: true` ONLY for long-lived RTP streaming sockets where static screens may pause >2s;
+/// short request/response sockets MUST pass `retryOnTimeout: false` so SO_RCVTIMEO aborts cleanly.
+private func recvExact(fd: Int32, count: Int, retryOnTimeout: Bool = false, isRunning: () -> Bool) -> [UInt8]? {
     var buf = [UInt8](repeating: 0, count: count)
     var got = 0
     while got < count {
@@ -153,13 +398,11 @@ private func recvExact(fd: Int32, count: Int, isRunning: () -> Bool) -> [UInt8]?
         if n > 0 {
             got += n
         } else if n == 0 {
-            // Peer closed connection
             return nil
         } else {
             let err = errno
-            if err == EINTR || err == EAGAIN || err == EWOULDBLOCK {
-                continue
-            }
+            if err == EINTR { continue }
+            if retryOnTimeout && (err == EAGAIN || err == EWOULDBLOCK) { continue }
             return nil
         }
     }
@@ -171,6 +414,8 @@ private func recvExact(fd: Int32, count: Int, isRunning: () -> Bool) -> [UInt8]?
 final class LPCMAudioPlayer {
     private var audioQueue: AudioQueueRef?
     private let lock = NSLock()
+    private let lifecycleLock = NSLock()
+    private var isDisposed = false
     private var freeBuffers = [AudioQueueBufferRef]()
     private var inFlightBuffers: Int = 0
     private var isStarted = false
@@ -216,9 +461,9 @@ final class LPCMAudioPlayer {
         )
         guard status == noErr, let validQueue = q else { return }
         AudioQueueSetParameter(validQueue, kAudioQueueParam_Volume, 1.0)
-        self.audioQueue = validQueue
 
         lock.lock()
+        self.audioQueue = validQueue
         for _ in 0..<bufferCount {
             var buf: AudioQueueBufferRef?
             if AudioQueueAllocateBuffer(validQueue, bufferByteSize, &buf) == noErr, let b = buf {
@@ -230,6 +475,8 @@ final class LPCMAudioPlayer {
 
     private func recycleBuffer(_ buffer: AudioQueueBufferRef) {
         lock.lock()
+        defer { lock.unlock() }
+        guard !isDisposed else { return }
         if inFlightBuffers > 0 {
             inFlightBuffers -= 1
         }
@@ -239,11 +486,20 @@ final class LPCMAudioPlayer {
         if freeBuffers.count < bufferCount {
             freeBuffers.append(buffer)
         }
-        lock.unlock()
     }
 
     func enqueueLPCM(_ pcmBytes: [UInt8]) {
-        guard !isMuted, pcmBytes.count >= 4, let q = audioQueue else { return }
+        guard !isMuted, pcmBytes.count >= 4 else { return }
+        // Serialize against stop() so AudioQueueDispose can never free buffers while memcpy/enqueue runs
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+
+        lock.lock()
+        guard !isDisposed, let q = audioQueue else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
 
         var offset = 0
         let end = (pcmBytes.count / 4) * 4
@@ -251,11 +507,10 @@ final class LPCMAudioPlayer {
         while offset < end {
             let chunkLen = min(Int(bufferByteSize), end - offset)
             lock.lock()
-            let bufOpt = freeBuffers.isEmpty ? nil : freeBuffers.removeFirst()
+            let bufOpt = (!isDisposed && !freeBuffers.isEmpty) ? freeBuffers.removeFirst() : nil
             lock.unlock()
 
             guard let buf = bufOpt else {
-                // Drop excess audio packet rather than building latency if queue is full
                 break
             }
 
@@ -268,7 +523,7 @@ final class LPCMAudioPlayer {
             let err = AudioQueueEnqueueBuffer(q, buf, 0, nil)
             if err != noErr {
                 lock.lock()
-                if freeBuffers.count < bufferCount {
+                if !isDisposed && freeBuffers.count < bufferCount {
                     freeBuffers.append(buf)
                 }
                 lock.unlock()
@@ -277,10 +532,12 @@ final class LPCMAudioPlayer {
 
             var shouldStart = false
             lock.lock()
-            inFlightBuffers += 1
-            if !isStarted && inFlightBuffers >= 2 {
-                isStarted = true
-                shouldStart = true
+            if !isDisposed {
+                inFlightBuffers += 1
+                if !isStarted && inFlightBuffers >= 2 {
+                    isStarted = true
+                    shouldStart = true
+                }
             }
             lock.unlock()
 
@@ -292,23 +549,29 @@ final class LPCMAudioPlayer {
     }
 
     func stop() {
-        guard let q = audioQueue else { return }
-        audioQueue = nil
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
         lock.lock()
+        guard !isDisposed, let q = audioQueue else {
+            isDisposed = true
+            lock.unlock()
+            return
+        }
+        isDisposed = true
+        audioQueue = nil
         isStarted = false
         inFlightBuffers = 0
+        freeBuffers.removeAll()
         lock.unlock()
         AudioQueueStop(q, true)
         AudioQueueDispose(q, true)
-        lock.lock()
-        freeBuffers.removeAll()
-        lock.unlock()
     }
 }
 
 // MARK: - WFD UIBC Client (Touch / Mouse / Scroll / Keyboard)
 
 final class UIBCClient {
+    private let stateLock = NSLock()
     private var fd: Int32 = -1
     private var lastHost: String = ""
     private var lastPort: UInt16 = 0
@@ -318,14 +581,25 @@ final class UIBCClient {
     private let moveLock = NSLock()
     private var pendingMove: (pointerId: UInt8, x: Int, y: Int)?
     private var moveDrainScheduled = false
-    var streamWidth: Int = 1920
-    var streamHeight: Int = 1080
+    private var _streamWidth: Int = 1920
+    private var _streamHeight: Int = 1080
+
+    var streamWidth: Int {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _streamWidth }
+        set { stateLock.lock(); _streamWidth = newValue; stateLock.unlock() }
+    }
+    var streamHeight: Int {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _streamHeight }
+        set { stateLock.lock(); _streamHeight = newValue; stateLock.unlock() }
+    }
 
     func connect(host: String, port: UInt16) -> Bool {
         closeSocket()
+        stateLock.lock()
         self.lastHost = host
         self.lastPort = port
         self.isClosed = false
+        stateLock.unlock()
         for attempt in 0..<3 {
             let sock = connectTCPSocket(host: host, port: port, timeoutSec: 3)
             if sock >= 0 {
@@ -333,7 +607,16 @@ final class UIBCClient {
                 setsockopt(sock, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcType, socklen_t(MemoryLayout<Int32>.size))
                 var tos: Int32 = 0xB8 // DSCP EF (Wi-Fi WMM AC_VO highest interactive priority)
                 setsockopt(sock, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
+                stateLock.lock()
+                if self.isClosed {
+                    stateLock.unlock()
+                    close(sock)
+                    return false
+                }
+                let prev = self.fd
                 self.fd = sock
+                stateLock.unlock()
+                if prev >= 0 { close(prev) }
                 sendHIDKeyboardInit()
                 return true
             }
@@ -344,56 +627,70 @@ final class UIBCClient {
     }
 
     private func sendPacketOrReconnect(_ pkt: [UInt8], label: String) {
-        if fd < 0 && !isClosed && !lastHost.isEmpty && lastPort > 0 {
-            let now = ProcessInfo.processInfo.systemUptime
-            if now - lastReconnectAttempt >= 1.0 {
-                lastReconnectAttempt = now
-                let sock = connectTCPSocket(host: lastHost, port: lastPort, timeoutSec: 1)
-                if sock >= 0 {
-                    var svcType: Int32 = Int32(NET_SERVICE_TYPE_VO)
-                    setsockopt(sock, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcType, socklen_t(MemoryLayout<Int32>.size))
-                    var tos: Int32 = 0xB8
-                    setsockopt(sock, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
-                    self.fd = sock
-                    SamportLogger.shared.log("UIBC", "Reconnected UIBC socket to \(lastHost):\(lastPort)")
+        stateLock.lock()
+        var currentFD = self.fd
+        let closed = self.isClosed
+        let host = self.lastHost
+        let port = self.lastPort
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldReconnect = (currentFD < 0 && !closed && !host.isEmpty && port > 0 && (now - lastReconnectAttempt) >= 1.0)
+        if shouldReconnect { lastReconnectAttempt = now }
+        stateLock.unlock()
+
+        if shouldReconnect {
+            let sock = connectTCPSocket(host: host, port: port, timeoutSec: 1)
+            if sock >= 0 {
+                var svcType: Int32 = Int32(NET_SERVICE_TYPE_VO)
+                setsockopt(sock, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcType, socklen_t(MemoryLayout<Int32>.size))
+                var tos: Int32 = 0xB8
+                setsockopt(sock, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
+                stateLock.lock()
+                if self.isClosed {
+                    stateLock.unlock()
+                    close(sock)
+                    return
                 }
+                let prev = self.fd
+                self.fd = sock
+                currentFD = sock
+                stateLock.unlock()
+                if prev >= 0 { close(prev) }
+                SamportLogger.shared.log("UIBC", "Reconnected UIBC socket to \(host):\(port)")
             }
         }
-        guard fd >= 0 else { return }
-        if !sendAll(fd: fd, bytes: pkt) {
+        guard currentFD >= 0 else { return }
+        if !sendAll(fd: currentFD, bytes: pkt) {
             SamportLogger.shared.log("UIBC", "Send failed (\(label)) -> closing dead UIBC socket for reconnect")
-            let dead = fd
-            fd = -1
-            if dead >= 0 { close(dead) }
+            stateLock.lock()
+            let toClose = (self.fd == currentFD) ? self.fd : -1
+            if self.fd == currentFD { self.fd = -1 }
+            stateLock.unlock()
+            if toClose >= 0 { close(toClose) }
         }
     }
 
     func closeSocket() {
-        isClosed = true
         moveLock.lock()
         pendingMove = nil
         moveDrainScheduled = false
         moveLock.unlock()
+        stateLock.lock()
+        isClosed = true
         let old = fd
         fd = -1
+        stateLock.unlock()
         if old >= 0 {
+            shutdown(old, SHUT_RDWR)
             close(old)
         }
     }
 
-    /// Registers a virtual USB HID hardware keyboard ("DeX keyboard") inside Samsung's libsecuibc.so (/dev/uhid)
-    /// by sending an initial 8-byte zeroed USB Boot Keyboard input report (inputCategory = 1 / HIDC).
-    /// Combined with touch_keyboard=1 and show_ime_with_hard_keyboard=0, this prevents Samsung HoneyBoard
-    /// from waking Display 0 (phone screen) or showing the on-screen soft keyboard when typing on Mac.
     func sendHIDKeyboardInit() {
         let pkt: [UInt8] = [
             0x00, 0x01, 0x00, 18,
-            0x01, // inputPath = 1 (USB)
-            0x00, // hidType = 0 (Keyboard -> registers "DeX keyboard" with built-in 63-byte descriptor)
-            0x00, // usage = 0 (HID Input Report)
-            0x00, 0x08, // report length = 8 bytes (modifier, reserved, 6 keycodes)
+            0x01, 0x00, 0x00, 0x00, 0x08,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00  // even-byte alignment padding
+            0x00
         ]
         queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             self?.sendPacketOrReconnect(pkt, label: "HID_INIT")
@@ -413,6 +710,31 @@ final class UIBCClient {
             UInt8((cy >> 8) & 0xFF), UInt8(cy & 0xFF),
             0x00
         ]
+    }
+
+    /// True 2-pointer WFD UIBC Generic Touch packet (18 bytes: header 4B + IE 3B + numPtrs 1B + 2*5B).
+    func sendMultiTouch(action: UInt8, p0: (Int, Int), p1: (Int, Int)) {
+        if action != 2 {
+            moveLock.lock()
+            pendingMove = nil
+            moveLock.unlock()
+        }
+        let maxW = max(1, streamWidth - 1)
+        let maxH = max(1, streamHeight - 1)
+        let x0 = UInt16(max(0, min(maxW, p0.0)))
+        let y0 = UInt16(max(0, min(maxH, p0.1)))
+        let x1 = UInt16(max(0, min(maxW, p1.0)))
+        let y1 = UInt16(max(0, min(maxH, p1.1)))
+        let pkt: [UInt8] = [
+            0x00, 0x00, 0x00, 18,
+            action, 0x00, 11,
+            2,
+            0, UInt8((x0 >> 8) & 0xFF), UInt8(x0 & 0xFF), UInt8((y0 >> 8) & 0xFF), UInt8(y0 & 0xFF),
+            1, UInt8((x1 >> 8) & 0xFF), UInt8(x1 & 0xFF), UInt8((y1 >> 8) & 0xFF), UInt8(y1 & 0xFF)
+        ]
+        queue.async { [weak self] in
+            self?.sendPacketOrReconnect(pkt, label: "MULTI_TOUCH_\(action)")
+        }
     }
 
     func sendTouch(action: UInt8, pointerId: UInt8 = 0, x: Int, y: Int) {
@@ -545,15 +867,19 @@ final class DaemonInputClient {
                 setsockopt(s, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcType, socklen_t(MemoryLayout<Int32>.size))
                 var tos: Int32 = 0xB8 // DSCP EF (Wi-Fi WMM AC_VO priority)
                 setsockopt(s, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
-                let magic = Array("INPT".utf8)
-                if sendAll(fd: s, bytes: magic) {
+                if let authPreamble = SamportCrypto.shared.buildTcpAuthPreamble(innerMagic: "INPT"),
+                   sendAll(fd: s, bytes: authPreamble) {
                     readySock = s
                 } else {
                     close(s)
                 }
             }
-            self?.queue.async { [weak self] in
-                guard let self = self else {
+            guard let strongSelf = self else {
+                if readySock >= 0 { close(readySock) }
+                return
+            }
+            strongSelf.queue.async { [weak strongSelf] in
+                guard let self = strongSelf else {
                     if readySock >= 0 { close(readySock) }
                     return
                 }
@@ -677,11 +1003,13 @@ final class WFDTSStreamDemuxer {
     private weak var displayLayer: AVSampleBufferDisplayLayer?
     let audioPlayer = LPCMAudioPlayer()
     var onVideoDimensionsChanged: ((Int, Int) -> Void)?
+    var onLayerFailed: (() -> Void)?
     private var videoPESBuffer = [UInt8]()
     private var audioPESBuffer = [UInt8]()
     private var sps: [UInt8]?
     private var pps: [UInt8]?
     private var formatDesc: CMVideoFormatDescription?
+    private var pendingLayerFlush = false
     private(set) var streamWidth: Int = 1920
     private(set) var streamHeight: Int = 1080
     private(set) var decodedFrames: Int = 0
@@ -846,6 +1174,10 @@ final class WFDTSStreamDemuxer {
             }
         }
 
+        if formatUpdated {
+            pendingLayerFlush = true
+        }
+
         if (formatUpdated || formatDesc == nil), let spsBytes = sps, let ppsBytes = pps {
             spsBytes.withUnsafeBufferPointer { spsBuf in
                 ppsBytes.withUnsafeBufferPointer { ppsBuf in
@@ -948,8 +1280,13 @@ final class WFDTSStreamDemuxer {
         // Enqueue directly on the high-priority RTP demuxer thread (AVSampleBufferDisplayLayer.enqueue is thread-safe)
         // so Main-Thread UI / mouse events NEVER delay or stutter video frames!
         if let layer = self.displayLayer {
-            if layer.status == .failed || formatUpdated {
+            let layerFailed = (layer.status == .failed)
+            if layerFailed || pendingLayerFlush {
+                pendingLayerFlush = false
                 layer.flush()
+                if layerFailed {
+                    onLayerFailed?()
+                }
             }
             layer.enqueue(validSample)
         }
@@ -1055,7 +1392,7 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         let sh = max(1.0, streamHeight)
         let wfdAspect: CGFloat = sw / sh
         let phoneAspect = max(0.2, phoneDisplayWidth / max(1.0, phoneDisplayHeight))
-        if isPhoneMirrorMode && phoneAspect < wfdAspect {
+        if isPhoneMirrorMode && abs(phoneAspect - wfdAspect) > 0.02 {
             let viewAspect = bw / bh
             let phoneRect: NSRect
             if viewAspect > phoneAspect {
@@ -1065,11 +1402,21 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
                 let ph = bw / phoneAspect
                 phoneRect = NSRect(x: 0, y: (bh - ph) / 2.0, width: bw, height: ph)
             }
-            let layerH = phoneRect.height
-            let layerW = layerH * wfdAspect
-            let layerX = phoneRect.midX - (layerW / 2.0)
-            let layerY = phoneRect.minY
-            displayLayer.frame = NSRect(x: layerX, y: layerY, width: layerW, height: layerH)
+            if phoneAspect < wfdAspect {
+                // Pillarbox crop (e.g. portrait phone inside 16:9 WFD)
+                let layerH = phoneRect.height
+                let layerW = layerH * wfdAspect
+                let layerX = phoneRect.midX - (layerW / 2.0)
+                let layerY = phoneRect.minY
+                displayLayer.frame = NSRect(x: layerX, y: layerY, width: layerW, height: layerH)
+            } else {
+                // Letterbox crop (e.g. wide 19.5:9 / 20:9 landscape phone inside 16:9 WFD)
+                let layerW = phoneRect.width
+                let layerH = layerW / wfdAspect
+                let layerX = phoneRect.minX
+                let layerY = phoneRect.midY - (layerH / 2.0)
+                displayLayer.frame = NSRect(x: layerX, y: layerY, width: layerW, height: layerH)
+            }
         } else {
             displayLayer.frame = bounds
         }
@@ -1104,7 +1451,7 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         let phoneAspect = max(0.2, phoneDisplayWidth / max(1.0, phoneDisplayHeight))
 
         let contentRect: NSRect
-        if isPhoneMirrorMode && phoneAspect < wfdAspect {
+        if isPhoneMirrorMode && abs(phoneAspect - wfdAspect) > 0.02 {
             let viewAspect = bw / bh
             if viewAspect > phoneAspect {
                 let pw = bh * phoneAspect
@@ -1230,8 +1577,11 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         let cx = Int(round(pinchCenterX))
         let cy = Int(round(pinchCenterY))
         let half = Int(round(pinchSpan))
-        uibc?.sendTouch(action: 1, pointerId: 1, x: min(maxX, cx + half), y: min(maxY, cy + half))
-        uibc?.sendTouch(action: 1, pointerId: 0, x: max(minX, cx - half), y: max(20, cy - half))
+        uibc?.sendMultiTouch(
+            action: 1,
+            p0: (max(minX, cx - half), max(20, cy - half)),
+            p1: (min(maxX, cx + half), min(maxY, cy + half))
+        )
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -1309,16 +1659,22 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
             let cx = Int(round(pinchCenterX))
             let cy = Int(round(pinchCenterY))
             let half = Int(round(pinchSpan))
-            uibc?.sendTouch(action: 0, pointerId: 0, x: max(minX, cx - half), y: max(20, cy - half))
-            uibc?.sendTouch(action: 0, pointerId: 1, x: min(maxX, cx + half), y: min(maxY, cy + half))
+            uibc?.sendMultiTouch(
+                action: 0,
+                p0: (max(minX, cx - half), max(20, cy - half)),
+                p1: (min(maxX, cx + half), min(maxY, cy + half))
+            )
         }
 
         pinchSpan = max(30.0, min(maxSpan, pinchSpan * (1.0 + Double(event.magnification) * 1.35)))
         let cx = Int(round(pinchCenterX))
         let cy = Int(round(pinchCenterY))
         let half = Int(round(pinchSpan))
-        uibc?.sendTouch(action: 2, pointerId: 0, x: max(minX, cx - half), y: max(20, cy - half))
-        uibc?.sendTouch(action: 2, pointerId: 1, x: min(maxX, cx + half), y: min(maxY, cy + half))
+        uibc?.sendMultiTouch(
+            action: 2,
+            p0: (max(minX, cx - half), max(20, cy - half)),
+            p1: (min(maxX, cx + half), min(maxY, cy + half))
+        )
 
         pinchEndWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -1562,6 +1918,13 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
                 }
             default: break
             }
+            // Never fall through unhandled Cmd+<key> shortcuts into text insertion / clipboard COMMIT_TEXT
+            return
+        }
+
+        // Never fall through raw Ctrl+<key> control characters into COMMIT_TEXT
+        if flags.contains(.control) {
+            return
         }
 
         // Special navigation / control keys
@@ -1577,6 +1940,26 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         case 53: // Escape
             resetMarkedComposition()
             enqueueKeyTap(27)
+            return
+        case 117: // Forward Delete
+            resetMarkedComposition()
+            onSpecialKeyEvent?(112) // KEYCODE_FORWARD_DEL
+            return
+        case 115: // Home
+            resetMarkedComposition()
+            onSpecialKeyEvent?(122) // KEYCODE_MOVE_HOME
+            return
+        case 119: // End
+            resetMarkedComposition()
+            onSpecialKeyEvent?(123) // KEYCODE_MOVE_END
+            return
+        case 116: // Page Up
+            resetMarkedComposition()
+            onSpecialKeyEvent?(92) // KEYCODE_PAGE_UP
+            return
+        case 121: // Page Down
+            resetMarkedComposition()
+            onSpecialKeyEvent?(93) // KEYCODE_PAGE_DOWN
             return
         case 123: // Left Arrow
             resetMarkedComposition()
@@ -1617,7 +2000,13 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
                 return
             }
             if let chars = event.characters, !chars.isEmpty {
-                syncMarkedDiffToDeX(targetText: chars, extraDelete: 0, isFinalCommit: true)
+                // Filter out macOS Private Use Area function keys (0xF700..0xF8FF) & raw ASCII control bytes
+                let printable = String(chars.unicodeScalars.filter { s in
+                    s.value >= 32 && s.value != 127 && !(s.value >= 0xF700 && s.value <= 0xF8FF)
+                })
+                if !printable.isEmpty {
+                    syncMarkedDiffToDeX(targetText: printable, extraDelete: 0, isFinalCommit: true)
+                }
             }
         }
     }
@@ -1774,6 +2163,7 @@ final class WFDSinkSession {
     let onLog: (String) -> Void
     let onStatusUpdate: (String) -> Void
     let onSessionEnded: () -> Void
+    let onUSBForwardsCleared: () -> Void
     let runADBCommand: ([String]) -> String
     let sendDaemonCommand: (String) -> String?
     let sendPhoneUDP: (String, String) -> Void
@@ -1810,7 +2200,8 @@ final class WFDSinkSession {
         sendPhoneUDP: @escaping (String, String) -> Void,
         onLog: @escaping (String) -> Void,
         onStatusUpdate: @escaping (String) -> Void,
-        onSessionEnded: @escaping () -> Void
+        onSessionEnded: @escaping () -> Void,
+        onUSBForwardsCleared: @escaping () -> Void = {}
     ) {
         self.useWifiLAN = useWifiLAN
         self.phoneIP = phoneIP
@@ -1829,6 +2220,10 @@ final class WFDSinkSession {
         self.onLog = onLog
         self.onStatusUpdate = onStatusUpdate
         self.onSessionEnded = onSessionEnded
+        self.onUSBForwardsCleared = onUSBForwardsCleared
+        self.demuxer.onLayerFailed = { [weak self] in
+            self?.requestIDRKeyframe()
+        }
     }
 
     func start() {
@@ -1846,16 +2241,27 @@ final class WFDSinkSession {
     }
 
     func stop() {
-        isRunning = false
-        demuxer.stop()
-        uibc.closeSocket()
-        daemonInput.closeSocket()
+        stateLock.lock()
+        _isRunning = false
         let cFD = rtpConnFD; rtpConnFD = -1
         let sFD = rtpServerFD; rtpServerFD = -1
         let rFD = rtspFD; rtspFD = -1
+        stateLock.unlock()
+
+        demuxer.stop()
+        uibc.closeSocket()
+        daemonInput.closeSocket()
         if cFD >= 0 { shutdown(cFD, SHUT_RDWR); close(cFD) }
         if sFD >= 0 { shutdown(sFD, SHUT_RDWR); close(sFD) }
         if rFD >= 0 { shutdown(rFD, SHUT_RDWR); close(rFD) }
+    }
+
+    private func currentRtspFD() -> Int32 {
+        stateLock.lock(); defer { stateLock.unlock() }; return rtspFD
+    }
+
+    private func currentRtpConnFD() -> Int32 {
+        stateLock.lock(); defer { stateLock.unlock() }; return rtpConnFD
     }
 
     func sendUnlockTap() {
@@ -1868,11 +2274,15 @@ final class WFDSinkSession {
     }
 
     func requestIDRKeyframe() {
+        stateLock.lock()
         let fd = rtspFD
-        guard fd >= 0, let sid = sessionID else { return }
+        let sid = sessionID
+        let cseq = myCSeq
+        if fd >= 0 && sid != nil { myCSeq += 1 }
+        stateLock.unlock()
+        guard fd >= 0, let validSid = sid else { return }
         let body = "wfd_idr_request\r\n"
-        let msg = "SET_PARAMETER rtsp://\(phoneIP)/wfd1.0 RTSP/1.0\r\nCSeq: \(myCSeq)\r\nSession: \(sid)\r\nContent-Type: text/parameters\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
-        myCSeq += 1
+        let msg = "SET_PARAMETER rtsp://\(phoneIP)/wfd1.0 RTSP/1.0\r\nCSeq: \(cseq)\r\nSession: \(validSid)\r\nContent-Type: text/parameters\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
         _ = sendAll(fd: fd, bytes: Array(msg.utf8))
     }
 
@@ -1881,33 +2291,45 @@ final class WFDSinkSession {
         let kaThread = Thread { [weak self] in
             var tmp = [UInt8](repeating: 0, count: 2048)
             let delimiter = Data([0x0D, 0x0A, 0x0D, 0x0A])
-            while let self = self, self.isRunning, self.rtspFD >= 0 {
+
+            func drainBufferedRTSP(fd: Int32) {
+                while let range = rtspBuf.range(of: delimiter) {
+                    let hdrData = rtspBuf.subdata(in: 0..<range.lowerBound)
+                    let hdrStr = String(data: hdrData, encoding: .utf8) ?? ""
+                    var cseq = 1
+                    var contentLen = 0
+                    for line in hdrStr.components(separatedBy: "\r\n") {
+                        let low = line.lowercased()
+                        if low.hasPrefix("cseq:") {
+                            cseq = Int(line.dropFirst(5).trimmingCharacters(in: .whitespaces)) ?? 1
+                        } else if low.hasPrefix("content-length:") {
+                            contentLen = Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)) ?? 0
+                        }
+                    }
+                    let totalNeeded = range.upperBound + max(0, contentLen)
+                    // Wait for full body before consuming header so split TCP segments never corrupt framing
+                    if rtspBuf.count < totalNeeded {
+                        break
+                    }
+                    rtspBuf.removeSubrange(0..<totalNeeded)
+                    if hdrStr.hasPrefix("GET_PARAMETER") || hdrStr.hasPrefix("SET_PARAMETER") || hdrStr.hasPrefix("OPTIONS") {
+                        let ok = "RTSP/1.0 200 OK\r\nCSeq: \(cseq)\r\n\r\n"
+                        _ = sendAll(fd: fd, bytes: Array(ok.utf8))
+                    }
+                }
+            }
+
+            while let self = self, self.isRunning {
+                let fd = self.currentRtspFD()
+                guard fd >= 0 else { break }
                 autoreleasepool {
-                    let n = recv(self.rtspFD, &tmp, tmp.count, 0)
+                    if !rtspBuf.isEmpty {
+                        drainBufferedRTSP(fd: fd)
+                    }
+                    let n = recv(fd, &tmp, tmp.count, 0)
                     if n > 0 {
                         rtspBuf.append(tmp, count: n)
-                        while let range = rtspBuf.range(of: delimiter) {
-                            let hdrData = rtspBuf.subdata(in: 0..<range.lowerBound)
-                            rtspBuf.removeSubrange(0..<range.upperBound)
-                            let hdrStr = String(data: hdrData, encoding: .utf8) ?? ""
-                            var cseq = 1
-                            var contentLen = 0
-                            for line in hdrStr.components(separatedBy: "\r\n") {
-                                let low = line.lowercased()
-                                if low.hasPrefix("cseq:") {
-                                    cseq = Int(line.dropFirst(5).trimmingCharacters(in: .whitespaces)) ?? 1
-                                } else if low.hasPrefix("content-length:") {
-                                    contentLen = Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)) ?? 0
-                                }
-                            }
-                            if contentLen > 0 && rtspBuf.count >= contentLen {
-                                rtspBuf.removeSubrange(0..<contentLen)
-                            }
-                            if hdrStr.hasPrefix("GET_PARAMETER") || hdrStr.hasPrefix("SET_PARAMETER") || hdrStr.hasPrefix("OPTIONS") {
-                                let ok = "RTSP/1.0 200 OK\r\nCSeq: \(cseq)\r\n\r\n"
-                                _ = sendAll(fd: self.rtspFD, bytes: Array(ok.utf8))
-                            }
-                        }
+                        drainBufferedRTSP(fd: fd)
                     } else if n == 0 {
                         self.isRunning = false
                     } else {
@@ -1933,12 +2355,10 @@ final class WFDSinkSession {
                     sendPhoneUDP(notifyPhoneIP, "MAC_DEX_DISCONNECTED")
                 }
                 _ = sendDaemonCommand("STOP_WFD_DEX")
-                if !alreadyTriggeredOnPhone && !useWifiLAN {
-                    _ = runADBCommand(["shell", "service call display 15; rm -f /sdcard/Documents/wfd/wfdconfig.txt; settings put secure show_ime_with_hard_keyboard 1"])
-                }
                 if !useWifiLAN {
-                    _ = runADBCommand(["forward", "--remove-all"])
-                    _ = runADBCommand(["reverse", "--remove-all"])
+                    // Remove only session-scoped tunnels; keep tcp:7240 alive while USB cable remains plugged
+                    _ = runADBCommand(["forward", "--remove", "tcp:7236"])
+                    _ = runADBCommand(["reverse", "--remove", "tcp:19000"])
                 }
             }
             DispatchQueue.main.async { [weak self] in
@@ -1949,21 +2369,24 @@ final class WFDSinkSession {
         let listenIP = useWifiLAN ? phoneIP : "127.0.0.1"
         let connectHost = useWifiLAN ? phoneIP : "127.0.0.1"
 
-        rtpServerFD = createTCPListener(port: 19000)
-        guard rtpServerFD >= 0 else {
+        let srvFD = createTCPListener(port: 19000, acceptTimeoutSec: 12)
+        stateLock.lock()
+        rtpServerFD = srvFD
+        stateLock.unlock()
+        guard srvFD >= 0, isRunning else {
             onLog("[Lỗi] Không thể mở cổng TCP 19000 trên Mac để nhận luồng RTP.")
             return
         }
 
-        if useWifiLAN {
-            // Pure Wi-Fi LAN session: connects directly to Fold8DeXDaemon (:7240) and WFD RTSP (:7236) without ADB
-        } else {
-            _ = runADBCommand(["forward", "--remove-all"])
-            _ = runADBCommand(["reverse", "--remove-all"])
+        if !useWifiLAN {
+            // Replace only session tunnels without dropping tcp:7240 continuity channel mid-flight
+            _ = runADBCommand(["forward", "--remove", "tcp:7236"])
+            _ = runADBCommand(["reverse", "--remove", "tcp:19000"])
             _ = runADBCommand(["forward", "tcp:7236", "tcp:7236"])
             _ = runADBCommand(["forward", "tcp:7240", "tcp:7240"])
             _ = runADBCommand(["reverse", "tcp:19000", "tcp:19000"])
         }
+        guard isRunning else { return }
 
         if alreadyTriggeredOnPhone {
             onLog("[+] Nhận tín hiệu trực tiếp từ app Samport trên điện thoại (\(connectHost):7236)!")
@@ -1972,25 +2395,18 @@ final class WFDSinkSession {
             let effW = (wfdMode == 2) ? targetWidth : 1920
             let effH = (wfdMode == 2) ? targetHeight : 1080
             let effFps = (effW >= 3840) ? 30 : fps
-            let brMin = (effW >= 3840) ? 35651584 : (effW >= 2560 ? 29360128 : 24117248)
-            let brInit = (effW >= 3840) ? 48234496 : (effW >= 2560 ? 41943040 : 33554432)
-            let brMax = (effW >= 3840) ? 65011712 : (effW >= 2560 ? 56623104 : 44040192)
-            let qpMin = (effW >= 3840) ? 9 : 8
-            let qpMax = (effW >= 3840) ? 20 : 18
             onLog("[*] Đang kích hoạt engine WFD gốc (mode=\(wfdMode), \(effW)x\(effH)@\(effFps), ip=\(listenIP):7236)...")
-            let wfdCfgCmd = "mkdir -p /sdcard/Documents/wfd && printf 'width \(effW)\\nheight \(effH)\\nfps \(effFps)\\nvideo_codec R1_H.264\\naudio_codec LPCM\\nhdcp 0\\nr2 0\\nbitrate_min \(brMin)\\nbitrate_init \(brInit)\\nbitrate_max \(brMax)\\nqp_min \(qpMin)\\nqp_max \(qpMax)\\n' > /sdcard/Documents/wfd/wfdconfig.txt && chmod 644 /sdcard/Documents/wfd/wfdconfig.txt"
-            if !useWifiLAN {
-                _ = runADBCommand(["shell", wfdCfgCmd])
-            }
             let transportTok = useWifiLAN ? "WIFI" : "USB"
-            let resSuffix = (wfdMode == 2) ? ":\(effW)x\(effH):\(transportTok)" : ":\(transportTok)"
+            let foldSuffix = (wfdMode == 0) ? (foldInnerScreen ? ":INNER" : ":OUTER") : ""
+            let resSuffix = (wfdMode == 2) ? ":\(effW)x\(effH):\(transportTok)" : "\(foldSuffix):\(transportTok)"
             let authSuffix = authToken.isEmpty ? "" : ":AUTH=\(authToken)"
             let startCmd = "START_WFD_DEX:\(listenIP):\(wfdMode)\(resSuffix)\(authSuffix)"
             SamportLogger.shared.log("WFD", "Sending \(startCmd)")
             let daemonResp = sendDaemonCommand(startCmd)
+            guard isRunning else { return }
             if let r = daemonResp, r.hasPrefix("OK:STARTED:") {
                 SamportLogger.shared.log("WFD", "Daemon started WFD: \(r)")
-                Thread.sleep(forTimeInterval: 0.65)
+                Thread.sleep(forTimeInterval: 0.55)
             } else if let r = daemonResp, (r.hasPrefix("ERR:PHONE_NOT_READY") || r.hasPrefix("AUTH_REQUIRED:")) {
                 SamportLogger.shared.log("WFD", "Session gated by phone: \(r)")
                 return
@@ -1999,26 +2415,20 @@ final class WFDSinkSession {
                 return
             }
         }
+        guard isRunning else { return }
 
-        rtspFD = connectTCPSocket(host: connectHost, port: 7236, timeoutSec: 8)
-        guard rtspFD >= 0 else {
-            onLog("[Lỗi] Không thể kết nối RTSP tới \(connectHost):7236.")
-            return
-        }
-        onLog("[+] Đã kết nối WFD RTSP tới \(connectHost):7236 (\(useWifiLAN ? "Wi-Fi LAN trực tiếp" : "Có dây USB-C Tunnel")).")
-        if !notifyPhoneIP.isEmpty && notifyPhoneIP != "127.0.0.1" {
-            sendPhoneUDP(notifyPhoneIP, "MAC_DEX_CONNECTED:\(wfdMode)")
-        }
-
+        // Retry RTSP connect + initial M1 read briefly while Samsung libremotedisplay_wfd.so binds TCP :7236
+        // (Over USB `adb forward`, connect() succeeds immediately even before the phone starts listening and yields EOF on recv.)
+        var connectedRtspFD: Int32 = -1
         var rtspBuf = Data()
-        var uibcPort: UInt16?
+        var firstRtspMsg: (headers: String, cseq: Int, body: String)? = nil
 
-        func recvRTSPMessage() -> (headers: String, cseq: Int, body: String)? {
+        func recvRTSPMessageFrom(fd: Int32) -> (headers: String, cseq: Int, body: String)? {
             let delimiter = Data([0x0D, 0x0A, 0x0D, 0x0A])
             var tmp = [UInt8](repeating: 0, count: 4096)
             while rtspBuf.range(of: delimiter) == nil {
                 if !isRunning { return nil }
-                let n = recv(rtspFD, &tmp, tmp.count, 0)
+                let n = recv(fd, &tmp, tmp.count, 0)
                 if n <= 0 { return nil }
                 rtspBuf.append(tmp, count: n)
             }
@@ -2039,7 +2449,7 @@ final class WFDSinkSession {
             }
             while rtspBuf.count < contentLen {
                 if !isRunning { return nil }
-                let n = recv(rtspFD, &tmp, tmp.count, 0)
+                let n = recv(fd, &tmp, tmp.count, 0)
                 if n <= 0 { return nil }
                 rtspBuf.append(tmp, count: n)
             }
@@ -2049,8 +2459,54 @@ final class WFDSinkSession {
             return (headers, cseq, body)
         }
 
+        for attempt in 0..<8 {
+            guard isRunning else { return }
+            let candidateFD = connectTCPSocket(host: connectHost, port: 7236, timeoutSec: 4)
+            if candidateFD < 0 {
+                if attempt < 7 { Thread.sleep(forTimeInterval: 0.35) }
+                continue
+            }
+            var m1Tv = timeval(tv_sec: 5, tv_usec: 0)
+            setsockopt(candidateFD, SOL_SOCKET, SO_RCVTIMEO, &m1Tv, socklen_t(MemoryLayout<timeval>.size))
+            rtspBuf.removeAll(keepingCapacity: true)
+            if let m1 = recvRTSPMessageFrom(fd: candidateFD) {
+                connectedRtspFD = candidateFD
+                firstRtspMsg = m1
+                break
+            }
+            close(candidateFD)
+            if attempt < 7 { Thread.sleep(forTimeInterval: 0.35) }
+        }
+        stateLock.lock()
+        if !_isRunning {
+            stateLock.unlock()
+            if connectedRtspFD >= 0 { close(connectedRtspFD) }
+            return
+        }
+        rtspFD = connectedRtspFD
+        stateLock.unlock()
+        guard connectedRtspFD >= 0, let initialMsg = firstRtspMsg else {
+            onLog("[Lỗi] Không thể kết nối RTSP tới \(connectHost):7236.")
+            return
+        }
+        var kaTv = timeval(tv_sec: 8, tv_usec: 0)
+        setsockopt(connectedRtspFD, SOL_SOCKET, SO_RCVTIMEO, &kaTv, socklen_t(MemoryLayout<timeval>.size))
+        onLog("[+] Đã kết nối WFD RTSP tới \(connectHost):7236 (\(useWifiLAN ? "Wi-Fi LAN trực tiếp" : "Có dây USB-C Tunnel")).")
+        if !notifyPhoneIP.isEmpty && notifyPhoneIP != "127.0.0.1" {
+            sendPhoneUDP(notifyPhoneIP, "MAC_DEX_CONNECTED:\(wfdMode)")
+        }
+
+        var uibcPort: UInt16?
+        var pendingInitialMsg: (headers: String, cseq: Int, body: String)? = initialMsg
+
         while isRunning {
-            guard let msg = recvRTSPMessage() else {
+            let msg: (headers: String, cseq: Int, body: String)
+            if let first = pendingInitialMsg {
+                pendingInitialMsg = nil
+                msg = first
+            } else if let next = recvRTSPMessageFrom(fd: connectedRtspFD) {
+                msg = next
+            } else {
                 onLog("[*] Kết nối RTSP đã đóng.")
                 return
             }
@@ -2098,22 +2554,30 @@ final class WFDSinkSession {
 
                     var clientAddr = sockaddr_in()
                     var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-                    rtpConnFD = withUnsafeMutablePointer(to: &clientAddr) {
+                    let acceptedFD = withUnsafeMutablePointer(to: &clientAddr) {
                         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                            accept(rtpServerFD, $0, &addrLen)
+                            accept(srvFD, $0, &addrLen)
                         }
                     }
-                    guard rtpConnFD >= 0 else {
-                        onLog("[Lỗi] Fold8 không kết nối RTP-over-TCP tới cổng 19000.")
+                    stateLock.lock()
+                    if !_isRunning {
+                        stateLock.unlock()
+                        if acceptedFD >= 0 { close(acceptedFD) }
+                        return
+                    }
+                    rtpConnFD = acceptedFD
+                    stateLock.unlock()
+                    guard acceptedFD >= 0 else {
+                        onLog("[Lỗi] Điện thoại không kết nối RTP-over-TCP tới cổng 19000 (kiểm tra Firewall macOS).")
                         return
                     }
                     var tv = timeval(tv_sec: 2, tv_usec: 0)
-                    setsockopt(rtpConnFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                    setsockopt(acceptedFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                     var rcvBuf: Int32 = 4 * 1024 * 1024
-                    setsockopt(rtpConnFD, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+                    setsockopt(acceptedFD, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
                     var noDelay: Int32 = 1
-                    setsockopt(rtpConnFD, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
-                    onLog("[+] Đã nhận kết nối RTP-over-TCP (cổng 19000) từ Fold8 (Video H.264 + Audio LPCM 48kHz)!")
+                    setsockopt(acceptedFD, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
+                    onLog("[+] Đã nhận kết nối RTP-over-TCP (cổng 19000) (Video H.264 + Audio LPCM 48kHz)!")
                 }
             } else if firstLine.hasPrefix("RTSP/1.0 200 OK") {
                 if msg.headers.contains("Transport:") && sessionID == nil {
@@ -2152,14 +2616,16 @@ final class WFDSinkSession {
         var lastFrames = 0
         var sentAutoUnlock = false
 
-        while isRunning && rtpConnFD >= 0 {
+        while isRunning {
+            let connFD = currentRtpConnFD()
+            guard connFD >= 0 else { break }
             let cont = autoreleasepool { () -> Bool in
-                guard let lenBytes = recvExact(fd: rtpConnFD, count: 2, isRunning: { [weak self] in self?.isRunning ?? false }) else {
+                guard let lenBytes = recvExact(fd: connFD, count: 2, retryOnTimeout: true, isRunning: { [weak self] in self?.isRunning ?? false }) else {
                     return false
                 }
                 let pktLen = (Int(lenBytes[0]) << 8) | Int(lenBytes[1])
                 guard pktLen > 12,
-                      let pkt = recvExact(fd: rtpConnFD, count: pktLen, isRunning: { [weak self] in self?.isRunning ?? false }) else {
+                      let pkt = recvExact(fd: connFD, count: pktLen, retryOnTimeout: true, isRunning: { [weak self] in self?.isRunning ?? false }) else {
                     return false
                 }
                 demuxer.feedRTPPayload(pkt[12..<pkt.count])
@@ -2492,9 +2958,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     var selectedWfdMode: Int = 2 // Driven by phone's DeX / Mirror toggle (2 = DeX, 0 = Mirror)
     var phoneRemoteReady: Bool = false
     var phonePreferredMode: Int = 2
-    var isWaitingForMirrorAuth: Bool = false
-    var pendingMirrorAuthToken: String = ""
-    var authCancelFlag: Bool = false
     var selectedFoldInnerScreen: Bool = false // false = Cover Screen (1248x1972), true = Inner Screen (2448x1848)
     var phoneLogicalSize = NSSize(width: 1248, height: 1972)
     var activeSerial: String?
@@ -2539,6 +3002,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     var didTriggerProximityLock: Bool = false
     var recentNotificationTimestamps = [String: TimeInterval]()
     var appIconPNGCache = [String: Data]()
+    private let iconCacheLock = NSLock()
+    private let stateSyncLock = NSLock()
+    private var isPresentingCallAlert = false
     var lastHandoffUrl: String = ""
     var lastHandoffTimestamp: TimeInterval = 0
     var isConnecting: Bool = false
@@ -2606,7 +3072,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 return bundled
             }
         }
-        return "/Users/lechaukha12/Documents/Codex/2026-11-29/t-i/outputs/" + filename
+        return filename
     }
 
     func controllerScriptPath() -> String {
@@ -2626,10 +3092,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if FileManager.default.fileExists(atPath: icns), let img = NSImage(contentsOfFile: icns) {
             return img
         }
-        let png = "/Users/lechaukha12/Documents/Codex/2026-11-29/t-i/work/samport-icon-clean.png"
-        if FileManager.default.fileExists(atPath: png), let img = NSImage(contentsOfFile: png) {
-            return img
-        }
         return nil
     }
 
@@ -2645,7 +3107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     /// Fast (<15ms) check for whether the phone is physically plugged into the Mac via a USB-C cable.
-    /// Returns the USB serial (e.g. "R5GLA2F191A") if a physical USB device is connected, or nil if wireless-only.
+    /// Returns the USB serial if a physical USB device is connected, or nil if wireless-only.
     func detectPhysicalUSBCableSerial() -> String? {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: adbBinaryPath())
@@ -2662,19 +3124,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty { continue }
                 let parts = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-                if parts.count >= 2 && parts[1] == "device" && !parts[0].contains(":") {
-                    return parts[0]
+                let serial = parts[0]
+                let isWirelessOrEmulator = serial.contains(":")
+                    || serial.contains("._adb")
+                    || serial.contains("._tcp")
+                    || serial.hasPrefix("emulator-")
+                if parts.count >= 2 && parts[1] == "device" && !isWirelessOrEmulator {
+                    return serial
                 }
             }
         } catch {}
         return nil
     }
 
-    func runADB(_ args: [String]) -> String {
+    func runADB(_ args: [String], serial explicitSerial: String? = nil, ignoreDefaultSerial: Bool = false) -> String {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: adbBinaryPath())
         var fullArgs = [String]()
-        if let s = activeSerial, !s.isEmpty {
+        let targetSerial: String?
+        if ignoreDefaultSerial {
+            targetSerial = explicitSerial
+        } else {
+            stateSyncLock.lock()
+            let fallback = activeSerial
+            stateSyncLock.unlock()
+            targetSerial = explicitSerial ?? fallback
+        }
+        if let s = targetSerial, !s.isEmpty {
             fullArgs.append(contentsOf: ["-s", s])
         }
         fullArgs.append(contentsOf: args)
@@ -2728,7 +3204,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         addr.sin_port = UInt16(7238).bigEndian
         guard inet_pton(AF_INET, phoneIP, &addr.sin_addr) == 1 else { return nil }
 
-        let bytes = Array(message.utf8)
+        let signed = SamportCrypto.shared.signUdpText(message)
+        let bytes = Array(signed.utf8)
         bytes.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             withUnsafePointer(to: &addr) {
@@ -2737,7 +3214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 }
             }
         }
-        var buf = [UInt8](repeating: 0, count: 512)
+        var buf = [UInt8](repeating: 0, count: 4096)
         var src = sockaddr_in()
         var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
         let n = withUnsafeMutablePointer(to: &src) {
@@ -2746,7 +3223,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
         guard n > 0 else { return nil }
-        return String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawReply = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if rawReply.hasPrefix("SENC:") {
+            return SamportCrypto.shared.decryptUdpMessage(rawReply, scope: "mac_req_enc")
+        }
+        return SamportCrypto.shared.verifyUdpText(rawReply, scope: "mac_req_auth")
     }
 
     func sendUDPToPhoneAPK(phoneIP: String, message: String) {
@@ -2756,12 +3237,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
 
-        var targets = getLocalBroadcastAddresses()
-        if !phoneIP.isEmpty && phoneIP != "127.0.0.1" && !targets.contains(phoneIP) {
-            targets.insert(phoneIP, at: 0)
+        var targets = [String]()
+        if !phoneIP.isEmpty && phoneIP != "127.0.0.1" && SamportCrypto.isValidIPv4(phoneIP) {
+            targets.append(phoneIP)
+        } else {
+            targets = getLocalBroadcastAddresses()
         }
 
-        let bytes = Array(message.utf8)
+        let signed = SamportCrypto.shared.signUdpText(message)
+        let bytes = Array(signed.utf8)
         for host in targets {
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -2785,14 +3269,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         defer { close(fd) }
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: 0, tv_usec: 350_000)
+        // 900ms comfortably outlasts Android's 150ms local daemon liveness check even after phone reboot
+        var tv = timeval(tv_sec: 0, tv_usec: 900_000)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         var targets = getLocalBroadcastAddresses()
-        if let ip = activeWifiIP, !ip.isEmpty, !targets.contains(ip) {
+        stateSyncLock.lock()
+        let cachedIP = activeWifiIP
+        stateSyncLock.unlock()
+        if let ip = cachedIP, !ip.isEmpty, !targets.contains(ip) {
             targets.insert(ip, at: 0)
         }
-        let msg = Array("MAC_DISCOVER".utf8)
+        let signedDiscover = SamportCrypto.shared.signUdpText("MAC_DISCOVER")
+        let msg = Array(signedDiscover.utf8)
         for host in targets {
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -2809,7 +3298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
 
-        var buf = [UInt8](repeating: 0, count: 512)
+        var buf = [UInt8](repeating: 0, count: 2048)
         var srcAddr = sockaddr_in()
         var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
         let n = withUnsafeMutablePointer(to: &srcAddr) {
@@ -2818,11 +3307,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
         guard n > 0 else { return nil }
-        let reply = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard reply.hasPrefix("FOLD8_APK_HERE:") else { return nil }
+        let rawReply = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let reply = SamportCrypto.shared.verifyUdpText(rawReply, scope: "mac_discover_reply"),
+              reply.hasPrefix("FOLD8_APK_HERE:") else { return nil }
         let parts = reply.components(separatedBy: ":")
         guard parts.count >= 4 else { return nil }
         let ip = parts[1]
+        guard SamportCrypto.isValidIPv4(ip) else { return nil }
         let hasPerm = (parts[2] == "1")
         let daemonAlive = (parts[3] == "1")
         let ready = (parts.count >= 6) ? (parts[5] == "1") : false
@@ -2855,7 +3346,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         self.udpTriggerFD = fd
 
         let t = Thread { [weak self] in
-            var buf = [UInt8](repeating: 0, count: 1024)
+            // 16 KB buffer prevents truncating long Vietnamese notifications & long handoff URLs
+            var buf = [UInt8](repeating: 0, count: 16384)
             while let self = self, self.udpTriggerFD >= 0 {
                 autoreleasepool {
                     var src = sockaddr_in()
@@ -2866,21 +3358,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         }
                     }
                     if n > 0 {
-                        let msg = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        if msg.hasPrefix("FOLD8_QUERY_USB") {
-                            let hasUsb = (self.detectPhysicalUSBCableSerial() != nil)
-                            let replyBytes = Array("MAC_USB_STATUS:\(hasUsb ? 1 : 0)".utf8)
-                            replyBytes.withUnsafeBytes { raw in
-                                guard let base = raw.baseAddress else { return }
-                                withUnsafePointer(to: &src) {
-                                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                                        _ = sendto(self.udpTriggerFD, base, replyBytes.count, 0, sa, srcLen)
-                                    }
-                                }
-                            }
-                        } else {
-                            self.handleIncomingPhoneUDP(msg)
+                        let rawMsg = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        // ONLY accept AES-256-GCM encrypted & replay-checked SENC: messages from our paired phone!
+                        guard let msg = SamportCrypto.shared.decryptUdpMessage(rawMsg, scope: "mac_udp7237") else {
+                            return
                         }
+                        self.handleIncomingPhoneUDP(msg)
                     }
                 }
             }
@@ -2892,14 +3375,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func handleIncomingPhoneUDP(_ msg: String) {
         let now = ProcessInfo.processInfo.systemUptime
-        // Passive-phone model: phone NEVER proactively initiates a remote session on Mac.
-        // We only record phone IP from discovery/ready beacons and honor Stop/Disconnect signals.
         if msg.hasPrefix("FOLD8_WFD_USB_READY:") || msg.hasPrefix("FOLD8_WFD_READY:") {
             let parts = msg.components(separatedBy: ":")
-            if parts.count >= 2 && !parts[1].isEmpty {
+            if parts.count >= 2 && SamportCrypto.isValidIPv4(parts[1]) {
                 let ip = parts[1]
                 DispatchQueue.main.async { [weak self] in
-                    self?.activeWifiIP = ip
+                    self?.setActiveWifiIP(ip)
                     self?.pollContinuityState()
                 }
             }
@@ -2908,10 +3389,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             guard now - lastTriggerTimestamp > 2.5 else { return }
             lastTriggerTimestamp = now
             let parts = msg.components(separatedBy: ":")
-            guard parts.count >= 3 else { return }
+            guard parts.count >= 3, SamportCrypto.isValidIPv4(parts[1]) else { return }
             let ip = parts[1]
             let port = Int(parts[2]) ?? 0
-            // R2 guard: never run an unsolicited background bootstrap while a remote session or Connect attempt is active!
             var busy = false
             DispatchQueue.main.sync {
                 busy = (self.wfdSession != nil || self.isConnecting)
@@ -2920,22 +3400,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 SamportLogger.shared.log("BOOTSTRAP", "Ignored UDP bootstrap (\(ip):\(port)) while session/Connect is active")
                 return
             }
-            SamportLogger.shared.log("BOOTSTRAP", "Phone requested passive wireless daemon bootstrap (\(ip):\(port))")
+            SamportLogger.shared.log("BOOTSTRAP", "Paired phone requested passive wireless daemon bootstrap (\(ip):\(port))")
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 _ = self?.bootstrapAfterRebootAndStartDeX(phoneIP: ip, tlsPort: port)
             }
         } else if msg.hasPrefix("FOLD8_STOP_DEX:") || msg.hasPrefix("FOLD8_WFD_STOPPED") {
             guard now - lastTriggerTimestamp > 0.6 else { return }
             lastTriggerTimestamp = now
-            SamportLogger.shared.log("SESSION", "Received remote stop signal from phone: \(msg)")
+            SamportLogger.shared.log("SESSION", "Received remote stop signal from paired phone: \(msg)")
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 self.userInitiatedStop = true
-                self.authCancelFlag = true
-                self.isWaitingForMirrorAuth = false
-                self.pendingMirrorAuthToken = ""
                 let s = self.wfdSession
                 self.wfdSession = nil
+                s?.suppressDisconnectCleanup = true
                 s?.stop()
                 self.closeDeXWindowSafely()
                 self.updateToggleUI()
@@ -2954,17 +3432,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    private func setActiveWifiIP(_ ip: String?) {
+        stateSyncLock.lock()
+        activeWifiIP = ip
+        stateSyncLock.unlock()
+    }
+
+    private func getActiveWifiIP() -> String? {
+        stateSyncLock.lock()
+        defer { stateSyncLock.unlock() }
+        return activeWifiIP
+    }
+
+    private func setActiveSerial(_ serial: String?) {
+        stateSyncLock.lock()
+        activeSerial = serial
+        stateSyncLock.unlock()
+    }
+
+    private func getActiveSerial() -> String? {
+        stateSyncLock.lock()
+        defer { stateSyncLock.unlock() }
+        return activeSerial
+    }
+
     @discardableResult
     private func bootstrapAfterRebootAndStartDeX(phoneIP: String, tlsPort: Int) -> Bool {
+        guard SamportCrypto.isValidIPv4(phoneIP) else { return false }
         daemonRecoveryLock.lock()
         defer { daemonRecoveryLock.unlock() }
 
-        // R2 guard: verify daemon health BEFORE touching ADB or restarting!
         if let pong = sendDaemonCommandToHost(host: phoneIP, cmd: "PING"), pong.hasPrefix("PONG") {
             SamportLogger.shared.log("BOOTSTRAP", "Daemon already healthy at \(phoneIP):7240 -> skipping restart")
             _ = sendUDPRequestToPhoneAPK(phoneIP: phoneIP, message: "MAC_SYNC_CONFIG", timeoutMs: 1500)
             DispatchQueue.main.async { [weak self] in
-                self?.activeWifiIP = phoneIP
+                self?.setActiveWifiIP(phoneIP)
                 self?.phoneDaemonAlive = true
                 self?.updateToggleUI()
             }
@@ -2976,26 +3478,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             targetPort = discoverBonjourAdbTlsPort(forIP: phoneIP)
         }
         var daemonBootstrapped = false
-        if targetPort > 0 {
+        if targetPort > 0 && targetPort <= 65535 {
             let target = "\(phoneIP):\(targetPort)"
-            let prevSerial = activeSerial
-            activeSerial = nil
-            var connOut = runADB(["connect", target])
+            // Use explicit serial parameter instead of mutating global activeSerial (eliminates race with USB threads!)
+            var connOut = runADB(["connect", target], serial: nil, ignoreDefaultSerial: true)
             if !connOut.lowercased().contains("connected to") {
-                // macOS sleep/Wi-Fi roaming can leave the background adb server with a stale route ("No route to host").
-                // Restart the adb server once and retry immediately.
-                _ = runADB(["kill-server"])
+                _ = runADB(["kill-server"], serial: nil, ignoreDefaultSerial: true)
                 Thread.sleep(forTimeInterval: 0.35)
-                connOut = runADB(["connect", target])
+                connOut = runADB(["connect", target], serial: nil, ignoreDefaultSerial: true)
             }
             if connOut.lowercased().contains("connected to") {
-                activeSerial = target
-                ensurePhoneDaemonRunningLocked(forceReplaceBinary: false)
-                _ = runADB(["shell", "settings", "put", "global", "adb_wifi_enabled", "0"])
-                _ = runADB(["disconnect", target])
+                provisionPairKeyToDevice(serial: target)
+                ensurePhoneDaemonRunningLocked(forceReplaceBinary: false, serial: target)
+                _ = runADB(["shell", "settings", "put", "global", "adb_wifi_enabled", "0"], serial: target, ignoreDefaultSerial: true)
+                _ = runADB(["disconnect", target], serial: nil, ignoreDefaultSerial: true)
                 daemonBootstrapped = true
             }
-            activeSerial = prevSerial
         }
         if !daemonBootstrapped {
             if let pong = sendDaemonCommandToHost(host: phoneIP, cmd: "PING"), pong.hasPrefix("PONG") {
@@ -3007,7 +3505,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            self.activeWifiIP = phoneIP
+            self.setActiveWifiIP(phoneIP)
             self.phoneDaemonAlive = daemonBootstrapped
             SamportLogger.shared.log("BOOTSTRAP", "Passive daemon bootstrap finished (ok=\(daemonBootstrapped))")
             self.pollContinuityState()
@@ -3020,16 +3518,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if !useWifi, let serial = usbSerial, !serial.isEmpty {
             daemonRecoveryLock.lock()
             defer { daemonRecoveryLock.unlock() }
-            // Re-check PONG inside lock in case another worker just finished starting it
-            _ = runADB(["forward", "tcp:7240", "tcp:7240"])
+            _ = runADB(["forward", "tcp:7240", "tcp:7240"], serial: serial, ignoreDefaultSerial: true)
             if let pong = sendDaemonCommandToHost(host: "127.0.0.1", cmd: "PING"), pong.hasPrefix("PONG") {
+                stateSyncLock.lock(); usbForwardedSerial = serial; stateSyncLock.unlock()
                 return true
             }
             SamportLogger.shared.log("RECOVERY", "Daemon unreachable over USB (\(serial)) -> starting single-instance daemon")
-            activeSerial = serial
-            ensurePhoneDaemonRunningLocked(forceReplaceBinary: false)
-            _ = runADB(["forward", "tcp:7240", "tcp:7240"])
-            usbForwardedSerial = serial
+            setActiveSerial(serial)
+            provisionPairKeyToDevice(serial: serial)
+            ensurePhoneDaemonRunningLocked(forceReplaceBinary: false, serial: serial)
+            _ = runADB(["forward", "tcp:7240", "tcp:7240"], serial: serial, ignoreDefaultSerial: true)
+            stateSyncLock.lock(); usbForwardedSerial = serial; stateSyncLock.unlock()
             if !wifiIP.isEmpty {
                 _ = sendUDPRequestToPhoneAPK(phoneIP: wifiIP, message: "MAC_SYNC_CONFIG", timeoutMs: 1500)
             }
@@ -3052,7 +3551,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 }
                 if bootResp.hasPrefix("OK:BOOTSTRAP:") {
                     let parts = bootResp.components(separatedBy: ":")
-                    let bIP = (parts.count >= 3 && !parts[2].isEmpty) ? parts[2] : wifiIP
+                    let bIP = (parts.count >= 3 && SamportCrypto.isValidIPv4(parts[2])) ? parts[2] : wifiIP
                     let bPort = (parts.count >= 4) ? (Int(parts[3]) ?? 0) : 0
                     if bootstrapAfterRebootAndStartDeX(phoneIP: bIP, tlsPort: bPort) {
                         for _ in 0..<6 {
@@ -3080,12 +3579,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             proc.waitUntilExit()
             let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
             for line in out.components(separatedBy: "\n") {
-                if line.contains("SRV"),
-                   let range = line.range(of: #"\b([1-9]\d{3,4})\b"#, options: .regularExpression),
-                   let p = Int(line[range]), p > 1024 {
-                    return p
+                let tokens = line.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+                if let srvIdx = tokens.firstIndex(of: "SRV"), srvIdx + 4 < tokens.count {
+                    // Zone format: <name> SRV <priority> <weight> <port> <target>
+                    if let port = Int(tokens[srvIdx + 3]), port > 1024 && port <= 65535 {
+                        let targetHost = tokens[srvIdx + 4]
+                        if !phoneIP.isEmpty && (targetHost.contains(phoneIP) || line.contains(phoneIP)) {
+                            return port
+                        }
+                    }
                 }
             }
+            return 0
         } catch {}
         return 0
     }
@@ -3107,18 +3612,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    /// Ensures Fold8DeXDaemon is running on the current ADB target.
-    /// R2 fix: strictly distinguishes ensure-running vs replace-binary:
-    /// - Checks whether daemon is ALREADY running on the device first.
-    /// - If already running and (!forceReplaceBinary || remote JAR SHA-256 matches local JAR): NEVER runs pkill!
-    private func ensurePhoneDaemonRunningLocked(forceReplaceBinary: Bool) {
+    /// Provisions the 256-bit shared pairing key over USB ADB to both Fold8DeXDaemon (/data/local/tmp/samport_pair.key)
+    /// and Samport.apk's Android 11+ Scoped Storage staging path (/sdcard/Android/data/com.fold8.dex/files/.pair_key.tmp).
+    private func provisionPairKeyToDevice(serial: String? = nil, forceStageApk: Bool = false) {
+        let keyHex = SamportCrypto.shared.keyHex()
+        guard keyHex.count == 64 else { return }
+        // Multi-PC aware key merge (up to 8 paired computers) + avoid rewriting .pair_key.tmp if already present
+        let stageClause = forceStageApk
+            ? "mkdir -p /sdcard/Android/data/com.fold8.dex/files && cp \"$F\" /sdcard/Android/data/com.fold8.dex/files/.pair_key.tmp"
+            : "if [ \"$ADDED\" = \"1\" ]; then mkdir -p /sdcard/Android/data/com.fold8.dex/files && cp \"$F\" /sdcard/Android/data/com.fold8.dex/files/.pair_key.tmp; fi"
+        let cmd = "umask 077; K='\(keyHex)'; F=/data/local/tmp/samport_pair.key; ADDED=0; if ! grep -qx \"$K\" \"$F\" 2>/dev/null; then (printf '%s\\n' \"$K\"; grep -vx \"$K\" \"$F\" 2>/dev/null | head -n 7) > \"$F.tmp\" && mv \"$F.tmp\" \"$F\" && chmod 600 \"$F\"; ADDED=1; fi; \(stageClause)"
+        _ = runADB(["shell", cmd], serial: serial, ignoreDefaultSerial: (serial != nil))
+    }
+
+    private func ensurePhoneDaemonRunningLocked(forceReplaceBinary: Bool, serial: String? = nil) {
         let jar = daemonJarPath()
         guard FileManager.default.fileExists(atPath: jar) else { return }
 
-        let psOut = runADB(["shell", "ps -ef 2>/dev/null | grep '[F]old8DeXDaemon' || true"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let psOut = runADB(["shell", "ps -ef 2>/dev/null | grep '[F]old8DeXDaemon' || true"], serial: serial, ignoreDefaultSerial: (serial != nil)).trimmingCharacters(in: .whitespacesAndNewlines)
         let isRunningOnPhone = !psOut.isEmpty
         let localSha = localFileSHA256(jar)
-        let remoteSha = runADB(["shell", "sha256sum /data/local/tmp/fold8-dex-daemon.jar 2>/dev/null | awk '{print $1}'"]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let remoteSha = runADB(["shell", "sha256sum /data/local/tmp/fold8-dex-daemon.jar 2>/dev/null | awk '{print $1}'"], serial: serial, ignoreDefaultSerial: (serial != nil)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let jarMatches = !localSha.isEmpty && (localSha == remoteSha)
 
         if isRunningOnPhone && (!forceReplaceBinary || jarMatches) {
@@ -3127,15 +3641,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
 
         if !jarMatches {
-            _ = runADB(["push", jar, "/data/local/tmp/fold8-dex-daemon.jar"])
+            _ = runADB(["push", jar, "/data/local/tmp/fold8-dex-daemon.jar"], serial: serial, ignoreDefaultSerial: (serial != nil))
         }
         if isRunningOnPhone {
             SamportLogger.shared.log("DAEMON", "Replacing outdated Fold8DeXDaemon binary (remote=\(remoteSha.prefix(8)), local=\(localSha.prefix(8)))")
-            _ = runADB(["shell", "pkill -f '^app_process.*Fold8DeXDaemon' >/dev/null 2>&1 || true"])
+            _ = runADB(["shell", "pkill -f '^app_process.*Fold8DeXDaemon' >/dev/null 2>&1 || true"], serial: serial, ignoreDefaultSerial: (serial != nil))
             Thread.sleep(forTimeInterval: 0.3)
         }
         let startCmd = "nohup setsid app_process -Djava.class.path=/data/local/tmp/fold8-dex-daemon.jar /data/local/tmp com.fold8.dex.Fold8DeXDaemon >/dev/null 2>&1 < /dev/null &"
-        _ = runADB(["shell", startCmd])
+        _ = runADB(["shell", startCmd], serial: serial, ignoreDefaultSerial: (serial != nil))
         Thread.sleep(forTimeInterval: 0.45)
     }
 
@@ -3154,16 +3668,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             SamportLogger.shared.log("PROVISION", "Skipped background USB provisioning while WFD session is active")
             return
         }
+        let serial = getActiveSerial()
         let apk = apkFilePath()
-        guard FileManager.default.fileExists(atPath: apk) else { return }
-        _ = runADB(["install", "-r", apk])
-        _ = runADB(["shell", "pm", "grant", "com.fold8.dex", "android.permission.WRITE_SECURE_SETTINGS"])
-        _ = runADB(["shell", "pm", "grant", "com.fold8.dex", "android.permission.POST_NOTIFICATIONS"])
-        _ = runADB(["shell", "dumpsys", "deviceidle", "whitelist", "+com.fold8.dex"])
-        _ = runADB(["shell", "settings", "put", "global", "adb_allowed_connection_time", "0"])
-        ensurePhoneDaemonRunningLocked(forceReplaceBinary: true)
+        var installedApk = false
+        if FileManager.default.fileExists(atPath: apk) {
+            _ = runADB(["install", "-r", apk], serial: serial, ignoreDefaultSerial: (serial != nil))
+            installedApk = true
+        }
+        _ = runADB(["shell", "pm", "grant", "com.fold8.dex", "android.permission.WRITE_SECURE_SETTINGS"], serial: serial, ignoreDefaultSerial: (serial != nil))
+        _ = runADB(["shell", "pm", "grant", "com.fold8.dex", "android.permission.POST_NOTIFICATIONS"], serial: serial, ignoreDefaultSerial: (serial != nil))
+        _ = runADB(["shell", "dumpsys", "deviceidle", "whitelist", "+com.fold8.dex"], serial: serial, ignoreDefaultSerial: (serial != nil))
+        _ = runADB(["shell", "settings", "put", "global", "adb_allowed_connection_time", "0"], serial: serial, ignoreDefaultSerial: (serial != nil))
+        provisionPairKeyToDevice(serial: serial, forceStageApk: installedApk)
+        ensurePhoneDaemonRunningLocked(forceReplaceBinary: true, serial: serial)
         if launchOnPhone {
-            _ = runADB(["shell", "am", "start", "-n", "com.fold8.dex/.MainActivity"])
+            _ = runADB(["shell", "am", "start", "-n", "com.fold8.dex/.MainActivity"], serial: serial, ignoreDefaultSerial: (serial != nil))
         }
         refreshStatus()
     }
@@ -3297,8 +3816,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             close(udpTriggerFD)
             udpTriggerFD = -1
         }
-        wfdSession?.stop()
-        _ = runController(["cleanup", "--json"])
+        let s = wfdSession
+        wfdSession = nil
+        s?.suppressDisconnectCleanup = true
+        s?.stop()
+        _ = sendDaemonCommandSync("STOP_WFD_DEX")
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -3416,9 +3938,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         dexResolutionPreference = pref
         updateToggleUI()
         rebuildMenuBarMenu()
-        if changed && wfdSession != nil && wfdSession?.wfdMode == 2 {
+        if changed, let oldSession = wfdSession, oldSession.wfdMode == 2 {
+            let wasWifi = oldSession.useWifiLAN
+            let targetHost = oldSession.phoneIP
+            let savedFrame = dexWindow?.frame
+            SamportLogger.shared.log("CONNECT", "Switching active DeX resolution to \(pref) (restarting session cleanly)")
             statusLabel.stringValue = tr("Đang đổi độ phân giải...", "Switching resolution...")
-            startDeXSession()
+            isSwitchingTransport = true
+            wfdSession = nil
+            oldSession.suppressDisconnectCleanup = true
+            oldSession.stop()
+            closeDeXWindowSafely()
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self = self else { return }
+                _ = self.sendDaemonCommandSync("STOP_WFD_DEX")
+                Thread.sleep(forTimeInterval: 0.45)
+                DispatchQueue.main.async {
+                    defer { self.isSwitchingTransport = false }
+                    guard self.wfdSession == nil && !self.userInitiatedStop else { return }
+                    self.openDeXDisplayWindow(
+                        useWifiLAN: wasWifi,
+                        phoneIP: targetHost,
+                        fps: 60,
+                        alreadyTriggeredOnPhone: false,
+                        preservedFrame: savedFrame
+                    )
+                    self.updateToggleUI()
+                }
+            }
         }
     }
 
@@ -3479,12 +4026,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let nowUptime = ProcessInfo.processInfo.systemUptime
             let slateBg = NSColor(calibratedRed: 51.0/255.0, green: 65.0/255.0, blue: 85.0/255.0, alpha: 1.0).cgColor
             let btnTitle: String
-            if self.isWaitingForMirrorAuth {
-                self.statusLabel.stringValue = self.tr("Xác thực vân tay / mật khẩu trên điện thoại...", "Authenticate on your phone...")
-                self.statusLabel.textColor = readyCyan
-                btnTitle = self.tr("Hủy", "Cancel")
-                self.toggleBgView.layer?.backgroundColor = dangerRed
-            } else if self.isConnecting {
+            if self.isConnecting {
                 self.statusLabel.stringValue = self.connectProgressText.isEmpty
                     ? self.tr("Đang kết nối...", "Connecting...")
                     : self.connectProgressText
@@ -3560,24 +4102,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let now = ProcessInfo.processInfo.systemUptime
             let usbSerial = self.detectPhysicalUSBCableSerial()
             if let serial = usbSerial {
-                self.activeSerial = serial
+                self.setActiveSerial(serial)
                 if self.autoProvisionedSerial != serial {
                     self.autoProvisionedSerial = serial
                     self.provisionPhoneAppAndDaemon(launchOnPhone: true)
                 }
-                if self.usbForwardedSerial != serial {
-                    _ = self.runADB(["forward", "tcp:7240", "tcp:7240"])
+                self.stateSyncLock.lock()
+                let needForward = (self.usbForwardedSerial != serial)
+                self.stateSyncLock.unlock()
+                if needForward {
+                    _ = self.runADB(["forward", "tcp:7240", "tcp:7240"], serial: serial, ignoreDefaultSerial: true)
+                    self.stateSyncLock.lock()
                     self.usbForwardedSerial = serial
+                    self.stateSyncLock.unlock()
                 }
             } else {
-                self.activeSerial = nil
+                self.setActiveSerial(nil)
+                self.stateSyncLock.lock()
                 self.usbForwardedSerial = nil
+                self.stateSyncLock.unlock()
             }
 
             // Only broadcast UDP discovery if we don't have a live phone IP or once every 12s
+            var didRunProbe = false
             var udpProbe: (ip: String, hasPerm: Bool, daemonAlive: Bool, ready: Bool, mode: Int)? = nil
-            if self.activeWifiIP == nil || (now - self.lastUdpDiscoveryTime) >= 12.0 {
+            if self.getActiveWifiIP() == nil || (now - self.lastUdpDiscoveryTime) >= 12.0 {
                 self.lastUdpDiscoveryTime = now
+                didRunProbe = true
                 udpProbe = self.probePhoneAPKOverUDP()
             }
 
@@ -3587,9 +4138,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     self.phoneDaemonAlive = probe.daemonAlive
                     self.phoneRemoteReady = probe.ready
                     self.phonePreferredMode = probe.mode
-                    self.selectedWfdMode = probe.mode
+                    if self.wfdSession == nil {
+                        self.selectedWfdMode = probe.mode
+                    }
                     if !probe.ip.isEmpty {
-                        self.activeWifiIP = probe.ip
+                        self.setActiveWifiIP(probe.ip)
+                    }
+                } else if didRunProbe && usbSerial == nil && self.wfdSession == nil {
+                    self.phoneApkReachable = false
+                    if self.phoneBatteryPercent < 0 {
+                        self.phoneDaemonAlive = false
+                        self.phoneRemoteReady = false
                     }
                 }
                 self.updateToggleUI()
@@ -3598,9 +4157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc func toggleDeXClicked() {
-        if isWaitingForMirrorAuth {
-            cancelPendingMirrorAuth()
-        } else if isConnecting {
+        if isConnecting {
             connectGeneration += 1
             isConnecting = false
             connectProgressText = ""
@@ -3611,20 +4168,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else {
             startDeXSession()
         }
-    }
-
-    private func cancelPendingMirrorAuth() {
-        let tok = pendingMirrorAuthToken
-        authCancelFlag = true
-        isWaitingForMirrorAuth = false
-        pendingMirrorAuthToken = ""
-        SamportLogger.shared.log("AUTH", "User cancelled Mirror authentication on Mac (token=\(tok))")
-        if !tok.isEmpty {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                _ = self?.sendDaemonCommandSync("CANCEL_AUTH:\(tok)")
-            }
-        }
-        updateToggleUI()
     }
 
     private func setConnectError(_ msg: String) {
@@ -3640,7 +4183,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func startDeXSession() {
         if isConnecting { return }
         userInitiatedStop = false
-        authCancelFlag = false
         isConnecting = true
         lastConnectError = ""
         lastConnectErrorUntil = 0
@@ -3666,25 +4208,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
             let usbSerial = self.detectPhysicalUSBCableSerial()
             var useWifi = (usbSerial == nil)
-            var targetIP = self.activeWifiIP ?? ""
+            var targetIP = self.getActiveWifiIP() ?? ""
             var probeDaemonAlive = true
 
             if let serial = usbSerial {
-                self.activeSerial = serial
+                self.setActiveSerial(serial)
                 if self.autoProvisionedSerial != serial {
                     self.autoProvisionedSerial = serial
                     self.provisionPhoneAppAndDaemon(launchOnPhone: false)
                 }
-                _ = self.runADB(["forward", "tcp:7240", "tcp:7240"])
+                _ = self.runADB(["forward", "tcp:7240", "tcp:7240"], serial: serial, ignoreDefaultSerial: true)
+                self.stateSyncLock.lock()
                 self.usbForwardedSerial = serial
+                self.stateSyncLock.unlock()
                 useWifi = false
                 SamportLogger.shared.log("CONNECT", "Selected USB-C transport (serial=\(serial))")
             } else {
                 if let probe = self.probePhoneAPKOverUDP() {
                     targetIP = probe.ip
                     probeDaemonAlive = probe.daemonAlive
+                    self.setActiveWifiIP(probe.ip)
                     DispatchQueue.main.async {
-                        self.activeWifiIP = probe.ip
                         self.phoneApkReachable = true
                         self.phoneDaemonAlive = probe.daemonAlive
                         self.phoneRemoteReady = probe.ready
@@ -3705,16 +4249,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
             // Step 1: Query phone's passive Ready state & DeX/Mirror toggle from daemon
             var cfgResp: String? = nil
+            var authMismatch = false
             if !useWifi || probeDaemonAlive {
                 for attempt in 0..<3 {
                     guard isStillValid() else { return }
-                    if let r = self.sendDaemonCommandToHost(host: connectHost, cmd: "GET_REMOTE_CONFIG"),
-                       r.hasPrefix("REMOTE_CONFIG:") {
-                        cfgResp = r
-                        break
+                    if let r = self.sendDaemonCommandToHost(host: connectHost, cmd: "GET_REMOTE_CONFIG") {
+                        if r.hasPrefix("REMOTE_CONFIG:") {
+                            cfgResp = r
+                            break
+                        }
+                        if r.hasPrefix("ERR:AUTH_") || r == "ERR:NOT_PAIRED" {
+                            authMismatch = true
+                            break
+                        }
                     }
                     if attempt < 2 { Thread.sleep(forTimeInterval: 0.25) }
                 }
+            }
+
+            if authMismatch {
+                SamportLogger.shared.log("CONNECT", "Auth v2 key mismatch at \(connectHost):7240")
+                let msg = self.tr(
+                    "Khóa bảo mật không khớp — cắm cáp USB 1 lần để ghép nối lại",
+                    "Pairing key mismatch — plug in USB once to re-pair"
+                )
+                self.setConnectError(msg)
+                return
             }
 
             // Step 1b: If daemon is unreachable (e.g. post-reboot or daemon exited), automatically recover it!
@@ -3790,46 +4350,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    private func sendDaemonCommandToHost(host: String, cmd: String) -> String? {
+    private func sendDaemonCommandToHost(host: String, cmd: String, recvTimeoutSec: Int = 5) -> String? {
         let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 3)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
-        var tv = timeval(tv_sec: 5, tv_usec: 0)
+        var tv = timeval(tv_sec: recvTimeoutSec, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        guard sendAll(fd: fd, bytes: Array("CMD\n\(cmd)\n".utf8)) else { return nil }
+        let cmdBytes = Array(cmd.utf8)
+        guard let packet = SamportCrypto.shared.buildTcpAuthPreamble(innerMagic: "CMD\n", cmdBytes: cmdBytes),
+              sendAll(fd: fd, bytes: packet) else { return nil }
+        var respData = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
-        let n = recv(fd, &buf, buf.count, 0)
-        guard n > 0 else { return nil }
-        return String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        while true {
+            let n = recv(fd, &buf, buf.count, 0)
+            if n > 0 {
+                respData.append(buf, count: n)
+                if respData.contains(0x0A) { break }
+            } else {
+                break
+            }
+        }
+        guard !respData.isEmpty,
+              let s = String(data: respData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !s.isEmpty else { return nil }
+        return s
     }
 
     private func stopDeXSession() {
         SamportLogger.shared.log("SESSION", "User clicked Disconnect on Mac")
         userInitiatedStop = true
-        authCancelFlag = true
         isConnecting = false
         connectGeneration += 1
         connectProgressText = ""
-        isWaitingForMirrorAuth = false
-        pendingMirrorAuthToken = ""
         let s = wfdSession
         wfdSession = nil
+        s?.suppressDisconnectCleanup = true
         s?.stop()
         closeDeXWindowSafely()
-        if let ip = activeWifiIP, !ip.isEmpty {
+        if let ip = getActiveWifiIP(), !ip.isEmpty {
             sendUDPToPhoneAPK(phoneIP: ip, message: "MAC_REQUEST_STOP")
         }
+        let wasWired = (s?.useWifiLAN == false)
+        let serial = getActiveSerial()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            _ = self?.sendDaemonCommandSync("STOP_WFD_DEX")
-        }
-        updateToggleUI()
-        showControlWindowAfterRemoteEnded()
-        DispatchQueue.global(qos: .userInitiated).async {
-            if let serial = self.activeSerial, !serial.isEmpty {
-                _ = self.runController(["cleanup", "--json"])
+            guard let self = self else { return }
+            _ = self.sendDaemonCommandSync("STOP_WFD_DEX")
+            if wasWired, let ser = serial, !ser.isEmpty {
+                _ = self.runADB(["forward", "--remove-all"], serial: ser, ignoreDefaultSerial: true)
+                _ = self.runADB(["reverse", "--remove-all"], serial: ser, ignoreDefaultSerial: true)
+                self.stateSyncLock.lock()
+                self.usbForwardedSerial = nil
+                self.stateSyncLock.unlock()
             }
             self.refreshStatus()
         }
+        updateToggleUI()
+        showControlWindowAfterRemoteEnded()
     }
 
     private func closeDeXWindowSafely() {
@@ -3903,7 +4479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         self.titlebarFoldInnerLabel = innerLbl
     }
 
-    private func openDeXDisplayWindow(useWifiLAN: Bool, phoneIP: String, fps: Int, alreadyTriggeredOnPhone: Bool = false, authToken: String = "") {
+    private func openDeXDisplayWindow(useWifiLAN: Bool, phoneIP: String, fps: Int, alreadyTriggeredOnPhone: Bool = false, authToken: String = "", preservedFrame: NSRect? = nil) {
         let prevMode = wfdSession?.wfdMode
         if let prevSession = wfdSession {
             wfdSession = nil
@@ -3911,7 +4487,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             prevSession.stop()
         }
         let sameModeAsPrev = (prevMode != nil && prevMode == selectedWfdMode)
-        let previousFrame = sameModeAsPrev ? dexWindow?.frame : nil
+        let previousFrame = preservedFrame ?? (sameModeAsPrev ? dexWindow?.frame : nil)
         closeDeXWindowSafely()
 
         let isPhoneMode = (selectedWfdMode == 0)
@@ -4004,11 +4580,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let effW = isPhoneMode ? 1920 : resSpec.width
         let effH = isPhoneMode ? 1080 : resSpec.height
         let effFps = isPhoneMode ? fps : resSpec.fps
-        var sessionRef: WFDSinkSession?
+        // Weak wrapper breaks the strong retain cycle between WFDSinkSession and its onSessionEnded closure!
+        final class WeakSessionBox { weak var session: WFDSinkSession? }
+        let weakBox = WeakSessionBox()
         let session = WFDSinkSession(
             useWifiLAN: useWifiLAN,
             phoneIP: phoneIP,
-            notifyPhoneIP: activeWifiIP ?? phoneIP,
+            notifyPhoneIP: getActiveWifiIP() ?? phoneIP,
             targetWidth: effW,
             targetHeight: effH,
             fps: effFps,
@@ -4037,9 +4615,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             },
             onSessionEnded: { [weak self] in
                 guard let self = self else { return }
-                guard let endedSession = sessionRef, self.wfdSession === endedSession else { return }
+                guard let endedSession = weakBox.session, self.wfdSession === endedSession else { return }
                 let wasWiredUSB = !endedSession.useWifiLAN
                 let wasUserStop = self.userInitiatedStop
+                let savedFrame = self.dexWindow?.frame
                 self.wfdSession = nil
                 self.closeDeXWindowSafely()
                 self.updateToggleUI()
@@ -4047,9 +4626,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 if wasWiredUSB && !wasUserStop && !self.isSwitchingTransport {
                     DispatchQueue.global(qos: .userInitiated).async {
                         if self.detectPhysicalUSBCableSerial() == nil {
-                            // USB-C cable was unplugged mid-session -> hand over cleanly to Wi-Fi for both DeX & Mirror
                             let probe = self.probePhoneAPKOverUDP()
-                            let wifiIP = probe?.ip ?? (self.activeWifiIP ?? "")
+                            let wifiIP = probe?.ip ?? (self.getActiveWifiIP() ?? "")
                             var readyOnPhone = false
                             if !wifiIP.isEmpty,
                                let cfg = self.sendDaemonCommandToHost(host: wifiIP, cmd: "GET_REMOTE_CONFIG"),
@@ -4059,14 +4637,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                             }
                             DispatchQueue.main.async {
                                 if !wifiIP.isEmpty {
-                                    self.activeWifiIP = wifiIP
+                                    self.setActiveWifiIP(wifiIP)
                                 }
                                 if !wifiIP.isEmpty && readyOnPhone && self.wfdSession == nil && !self.userInitiatedStop {
                                     let modeName = (endedSession.wfdMode == 0) ? "Mirror" : "DeX"
                                     SamportLogger.shared.log("TRANSPORT", "USB-C unplugged mid-\(modeName) -> handing over to Wi-Fi (\(wifiIP))")
                                     self.selectedWfdMode = endedSession.wfdMode
                                     self.statusLabel.stringValue = self.tr("Đang chuyển sang Không dây...", "Switching to Wireless...")
-                                    self.openDeXDisplayWindow(useWifiLAN: true, phoneIP: wifiIP, fps: 60, alreadyTriggeredOnPhone: false)
+                                    self.openDeXDisplayWindow(
+                                        useWifiLAN: true,
+                                        phoneIP: wifiIP,
+                                        fps: 60,
+                                        alreadyTriggeredOnPhone: false,
+                                        preservedFrame: savedFrame
+                                    )
                                     self.updateToggleUI()
                                 } else {
                                     self.showControlWindowAfterRemoteEnded()
@@ -4075,17 +4659,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                             }
                             return
                         }
-                        self.showControlWindowAfterRemoteEnded()
-                        self.refreshStatus()
+                        DispatchQueue.main.async {
+                            self.showControlWindowAfterRemoteEnded()
+                            self.refreshStatus()
+                        }
                     }
                 } else {
                     SamportLogger.shared.log("SESSION", "Remote session ended (mode=\(endedSession.wfdMode == 0 ? "Mirror" : "DeX"))")
                     self.showControlWindowAfterRemoteEnded()
                     self.refreshStatus()
                 }
+            },
+            onUSBForwardsCleared: { [weak self] in
+                guard let self = self else { return }
+                self.stateSyncLock.lock()
+                self.usbForwardedSerial = nil
+                self.stateSyncLock.unlock()
             }
         )
-        sessionRef = session
+        weakBox.session = session
         session.demuxer.audioPlayer.isMuted = false
         session.demuxer.onVideoDimensionsChanged = { [weak self, weak session] w, h in
             session?.uibc.streamWidth = w
@@ -4112,11 +4704,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func daemonTargetHosts() -> [String] {
         var hosts = [String]()
-        let isWired = (wfdSession?.useWifiLAN == false)
+        stateSyncLock.lock()
+        let usbFwd = usbForwardedSerial
+        let wifiIP = activeWifiIP
+        stateSyncLock.unlock()
+        let isWired = (wfdSession?.useWifiLAN == false) || (wfdSession == nil && usbFwd != nil)
         if isWired {
             hosts.append("127.0.0.1")
         }
-        if let ip = activeWifiIP, !ip.isEmpty, ip != "127.0.0.1" {
+        if let ip = wifiIP, !ip.isEmpty, ip != "127.0.0.1", SamportCrypto.isValidIPv4(ip) {
             hosts.append(ip)
         }
         if !isWired {
@@ -4129,60 +4725,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let isLongCmd = cmd.hasPrefix("START_WFD_DEX:") || cmd == "STOP_WFD_DEX" || cmd.hasPrefix("SET_FOLD_SCREEN:")
         let recvTimeoutSec: Int = isLongCmd ? 6 : 2
         for host in daemonTargetHosts() {
-            let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 2)
-            if fd >= 0 {
-                defer { close(fd) }
-                var tv = timeval(tv_sec: recvTimeoutSec, tv_usec: 0)
-                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-                let payload = Array(("CMD\n" + cmd + "\n").utf8)
-                if sendAll(fd: fd, bytes: payload) {
-                    var respData = Data()
-                    var buf = [UInt8](repeating: 0, count: 4096)
-                    while true {
-                        let n = recv(fd, &buf, buf.count, 0)
-                        if n > 0 {
-                            respData.append(buf, count: n)
-                            if respData.contains(0x0A) { break }
-                        } else {
-                            break
-                        }
-                    }
-                    if let s = String(data: respData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-                        return s
-                    }
-                }
-            }
-        }
-
-        // UDP fallback via port 7239 / 7238
-        if let ip = activeWifiIP, !ip.isEmpty, ip != "127.0.0.1" {
-            for port: UInt16 in [7239, 7238] {
-                let fd = socket(AF_INET, SOCK_DGRAM, 0)
-                if fd >= 0 {
-                    defer { close(fd) }
-                    var tv = timeval(tv_sec: 0, tv_usec: 600_000)
-                    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-                    var addr = sockaddr_in()
-                    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-                    addr.sin_family = sa_family_t(AF_INET)
-                    addr.sin_port = port.bigEndian
-                    if inet_pton(AF_INET, ip, &addr.sin_addr) == 1 {
-                        let bytes = Array(cmd.utf8)
-                        bytes.withUnsafeBytes { raw in
-                            guard let base = raw.baseAddress else { return }
-                            withUnsafePointer(to: &addr) {
-                                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                                    _ = sendto(fd, base, bytes.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
-                                }
-                            }
-                        }
-                        var buf = [UInt8](repeating: 0, count: 8192)
-                        let n = recv(fd, &buf, buf.count, 0)
-                        if n > 0, let s = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
-                            return s
-                        }
-                    }
-                }
+            if let reply = sendDaemonCommandToHost(host: host, cmd: cmd, recvTimeoutSec: recvTimeoutSec) {
+                return reply
             }
         }
         return nil
@@ -4294,8 +4838,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 3)
             if fd >= 0 {
                 defer { close(fd) }
-                var hdr = [UInt8]()
-                hdr.append(contentsOf: Array("FILE".utf8))
+                guard let authHdr = SamportCrypto.shared.buildTcpAuthPreamble(innerMagic: "FILE") else { continue }
+                var hdr = authHdr
                 var nameLenBE = UInt32(nameBytes.count).bigEndian
                 withUnsafeBytes(of: &nameLenBE) { hdr.append(contentsOf: $0) }
                 hdr.append(contentsOf: nameBytes)
@@ -4308,12 +4852,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
                 var sentAll = true
                 while true {
-                    let chunk = fh.readData(ofLength: 65536)
-                    if chunk.isEmpty { break }
-                    if !sendAll(fd: fd, bytes: Array(chunk)) {
-                        sentAll = false
-                        break
+                    let keepGoing = autoreleasepool { () -> Bool in
+                        let chunk = fh.readData(ofLength: 65536)
+                        if chunk.isEmpty { return false }
+                        if !sendAll(fd: fd, bytes: Array(chunk)) {
+                            sentAll = false
+                            return false
+                        }
+                        return true
                     }
+                    if !keepGoing { break }
                 }
                 if !sentAll { continue }
 
@@ -4390,12 +4938,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func windowWillClose(_ notification: Notification) {
         if let closedWin = notification.object as? NSWindow, closedWin == dexWindow {
             userInitiatedStop = true
+            isConnecting = false
+            connectGeneration += 1
+            connectProgressText = ""
             dexWindow = nil
             dexView = nil
+            titlebarFoldPillView = nil
+            titlebarFoldCoverBgView = nil
+            titlebarFoldInnerBgView = nil
+            titlebarFoldCoverLabel = nil
+            titlebarFoldInnerLabel = nil
             let s = wfdSession
             wfdSession = nil
             s?.stop()
-            if let ip = activeWifiIP, !ip.isEmpty {
+            if let ip = getActiveWifiIP(), !ip.isEmpty {
                 sendUDPToPhoneAPK(phoneIP: ip, message: "MAC_REQUEST_STOP")
             }
             updateToggleUI()
@@ -4670,10 +5226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.menuNowPlayingItem?.title = self.tr("Điều khiển Nhạc trên \(dev)", "Media Controls (\(dev))")
             }
 
-            if self.isWaitingForMirrorAuth {
-                self.menuConnectItem?.title = self.tr("Hủy xác thực trên điện thoại", "Cancel Phone Authentication")
-                self.menuConnectItem?.state = .mixed
-            } else if let s = self.wfdSession {
+            if let s = self.wfdSession {
                 let activeMode = (s.wfdMode == 0) ? "Mirror" : "DeX"
                 self.menuConnectItem?.title = self.tr("Ngắt kết nối (\(activeMode))", "Disconnect (\(activeMode))")
                 self.menuConnectItem?.state = .on
@@ -4721,13 +5274,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     defer { close(fd) }
                     var tv = timeval(tv_sec: 4, tv_usec: 0)
                     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-                    guard sendAll(fd: fd, bytes: Array("GLOG".utf8)) else { continue }
-                    guard let magic = recvExact(fd: fd, count: 4, isRunning: { true }),
+                    guard let authHdr = SamportCrypto.shared.buildTcpAuthPreamble(innerMagic: "GLOG"),
+                          sendAll(fd: fd, bytes: authHdr) else { continue }
+                    guard let magic = recvExact(fd: fd, count: 4, retryOnTimeout: false, isRunning: { true }),
                           String(bytes: magic, encoding: .utf8) == "OKLG" else { continue }
-                    guard let lenBytes = recvExact(fd: fd, count: 4, isRunning: { true }) else { continue }
+                    guard let lenBytes = recvExact(fd: fd, count: 4, retryOnTimeout: false, isRunning: { true }) else { continue }
                     let length = (Int(lenBytes[0]) << 24) | (Int(lenBytes[1]) << 16) | (Int(lenBytes[2]) << 8) | Int(lenBytes[3])
                     if length > 0 && length <= 2 * 1024 * 1024,
-                       let body = recvExact(fd: fd, count: length, isRunning: { true }) {
+                       let body = recvExact(fd: fd, count: length, retryOnTimeout: false, isRunning: { true }) {
                         pulled = Data(body)
                         break
                     } else if length == 0 {
@@ -4808,42 +5362,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc func menuToggleHotspotClicked() {
         let nextVal = phoneHotspotActive ? "0" : "1"
+        let wantOn = !phoneHotspotActive
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self = self else { return }
-            _ = self.sendDaemonCommandSync("TOGGLE_HOTSPOT:\(nextVal)")
-            self.phoneHotspotActive.toggle()
-            self.updateMenuBarUI()
+            let resp = self.sendDaemonCommandSync("TOGGLE_HOTSPOT:\(nextVal)") ?? ""
+            let ok = resp.hasPrefix("OK:")
             let dev = self.phoneDeviceName
             DispatchQueue.main.async {
-                self.showFloatingToastBanner(
-                    title: self.phoneHotspotActive
-                        ? self.tr("Đã bật Điểm phát sóng 5G trên \(dev)", "5G Hotspot Enabled on \(dev)")
-                        : self.tr("Đã tắt Điểm phát sóng 5G trên \(dev)", "5G Hotspot Disabled on \(dev)"),
-                    subtitle: "Samport Instant Hotspot",
-                    body: "",
-                    isOTP: false
-                )
+                if ok {
+                    self.phoneHotspotActive = wantOn
+                    self.updateMenuBarUI()
+                    self.showFloatingToastBanner(
+                        title: wantOn
+                            ? self.tr("Đã bật Điểm phát sóng 5G trên \(dev)", "5G Hotspot Enabled on \(dev)")
+                            : self.tr("Đã tắt Điểm phát sóng 5G trên \(dev)", "5G Hotspot Disabled on \(dev)"),
+                        subtitle: "Samport Instant Hotspot",
+                        body: "",
+                        isOTP: false
+                    )
+                } else {
+                    self.showFloatingToastBanner(
+                        title: self.tr("Không thể kết nối tới \(dev)", "Cannot Reach \(dev)"),
+                        subtitle: self.tr("Kiểm tra kết nối USB hoặc Wi-Fi", "Check USB or Wi-Fi connection"),
+                        body: "",
+                        isOTP: false
+                    )
+                }
             }
         }
     }
 
     @objc func menuToggleDndClicked() {
         let nextVal = phoneDndActive ? "0" : "1"
+        let wantOn = !phoneDndActive
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self = self else { return }
-            _ = self.sendDaemonCommandSync("SET_DND:\(nextVal)")
-            self.phoneDndActive.toggle()
-            self.updateMenuBarUI()
+            let resp = self.sendDaemonCommandSync("SET_DND:\(nextVal)") ?? ""
+            let ok = resp.hasPrefix("OK:")
             let dev = self.phoneDeviceName
             DispatchQueue.main.async {
-                self.showFloatingToastBanner(
-                    title: self.phoneDndActive
-                        ? self.tr("Đã bật Không làm phiền (DND) trên \(dev)", "Do Not Disturb Enabled on \(dev)")
-                        : self.tr("Đã tắt Không làm phiền (DND) trên \(dev)", "Do Not Disturb Disabled on \(dev)"),
-                    subtitle: "Samport Focus Sync",
-                    body: "",
-                    isOTP: false
-                )
+                if ok {
+                    self.phoneDndActive = wantOn
+                    self.updateMenuBarUI()
+                    self.showFloatingToastBanner(
+                        title: wantOn
+                            ? self.tr("Đã bật Không làm phiền (DND) trên \(dev)", "Do Not Disturb Enabled on \(dev)")
+                            : self.tr("Đã tắt Không làm phiền (DND) trên \(dev)", "Do Not Disturb Disabled on \(dev)"),
+                        subtitle: "Samport Focus Sync",
+                        body: "",
+                        isOTP: false
+                    )
+                } else {
+                    self.showFloatingToastBanner(
+                        title: self.tr("Không thể kết nối tới \(dev)", "Cannot Reach \(dev)"),
+                        subtitle: self.tr("Kiểm tra kết nối USB hoặc Wi-Fi", "Check USB or Wi-Fi connection"),
+                        body: "",
+                        isOTP: false
+                    )
+                }
             }
         }
     }
@@ -4859,9 +5435,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self = self else { return }
             let resp = self.sendDaemonCommandSync("RING_PHONE:AUTO") ?? ""
-            let ringing = resp.contains("OK:RING:1") || resp.contains("RINGING")
             let dev = self.phoneDeviceName
             DispatchQueue.main.async {
+                guard resp.hasPrefix("OK:") else {
+                    self.showFloatingToastBanner(
+                        title: self.tr("Không thể kết nối tới \(dev)", "Cannot Reach \(dev)"),
+                        subtitle: self.tr("Kiểm tra kết nối USB hoặc Wi-Fi", "Check USB or Wi-Fi connection"),
+                        body: "",
+                        isOTP: false
+                    )
+                    return
+                }
+                let ringing = resp.contains("OK:RING:1") || resp.contains("RINGING")
                 self.showFloatingToastBanner(
                     title: ringing
                         ? self.tr("Đang đổ chuông \(dev) ở âm lượng tối đa", "Ringing \(dev) at Max Volume")
@@ -4877,6 +5462,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc func menuToggleProximityLockClicked() {
         proximityAutoLockEnabled.toggle()
         didTriggerProximityLock = false
+        if proximityAutoLockEnabled {
+            // Reset grace timer so enabling Proximity Auto-Lock while phone was briefly offline doesn't lock Mac immediately
+            lastPhoneSeenTimestamp = ProcessInfo.processInfo.systemUptime
+        }
         updateMenuBarUI()
         let dev = phoneDeviceName
         showFloatingToastBanner(
@@ -4901,43 +5490,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
             if self.wfdSession == nil, let usbSerial = self.detectPhysicalUSBCableSerial() {
-                if self.activeSerial != usbSerial {
-                    self.activeSerial = usbSerial
-                }
-                if self.usbForwardedSerial != usbSerial {
-                    _ = self.runADB(["forward", "tcp:7240", "tcp:7240"])
+                self.setActiveSerial(usbSerial)
+                self.stateSyncLock.lock()
+                let needForward = (self.usbForwardedSerial != usbSerial)
+                self.stateSyncLock.unlock()
+                if needForward {
+                    _ = self.runADB(["forward", "tcp:7240", "tcp:7240"], serial: usbSerial, ignoreDefaultSerial: true)
+                    self.stateSyncLock.lock()
                     self.usbForwardedSerial = usbSerial
+                    self.stateSyncLock.unlock()
                 }
             }
 
             let now = ProcessInfo.processInfo.systemUptime
             let rawResp = self.sendDaemonCommandSync("GET_CONTINUITY_STATE")
-            if rawResp == "ERR:UNKNOWN_CMD", let serial = self.activeSerial, !serial.isEmpty {
-                // Auto-upgrade legacy daemon & APK to Continuity Suite v1.2.0
+            if (rawResp == "ERR:UNKNOWN" || rawResp == "ERR:UNKNOWN_CMD"), let serial = self.getActiveSerial(), !serial.isEmpty {
                 self.provisionPhoneAppAndDaemon(launchOnPhone: false)
                 return
             }
             guard let resp = rawResp,
                   resp.hasPrefix("STATE:") else {
-                // Phone not reachable in this tick
-                if self.lastPhoneSeenTimestamp > 0 && (now - self.lastPhoneSeenTimestamp) > 10.0 {
-                    self.phoneBatteryPercent = -1
-                    self.updateMenuBarUI()
-                }
-                if self.proximityAutoLockEnabled && self.hasEverConnectedPhone &&
-                    !self.didTriggerProximityLock && self.lastPhoneSeenTimestamp > 0 &&
-                    (now - self.lastPhoneSeenTimestamp) > 30.0 {
-                    self.didTriggerProximityLock = true
-                    self.lockMacScreenNow()
+                DispatchQueue.main.async {
+                    if self.lastPhoneSeenTimestamp > 0 && (now - self.lastPhoneSeenTimestamp) > 10.0 {
+                        self.phoneBatteryPercent = -1
+                        if self.wfdSession == nil {
+                            self.phoneDaemonAlive = false
+                            self.phoneRemoteReady = false
+                            self.phoneApkReachable = false
+                        }
+                        self.updateToggleUI()
+                    }
+                    if self.proximityAutoLockEnabled && self.hasEverConnectedPhone &&
+                        !self.didTriggerProximityLock && self.lastPhoneSeenTimestamp > 0 &&
+                        (now - self.lastPhoneSeenTimestamp) > 30.0 {
+                        self.didTriggerProximityLock = true
+                        self.lockMacScreenNow()
+                    }
                 }
                 return
             }
 
-            self.lastPhoneSeenTimestamp = now
-            self.hasEverConnectedPhone = true
-            self.didTriggerProximityLock = false
-
-            // Format: STATE:<battery>:<charging>:<dnd>:<hotspot>:<callState>:<b64Caller>:<b64Title>:<b64Artist>:<b64PendingNotif>:<b64HandoffUrl>
             let body = String(resp.dropFirst("STATE:".count))
             let parts = body.components(separatedBy: ":")
             guard parts.count >= 8 else { return }
@@ -4953,45 +5545,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let pendingNotifB64 = (parts.count >= 10) ? parts[9] : ""
             let pendingHandoffB64 = (parts.count >= 11) ? parts[10] : ""
             let devNameDecoded = (parts.count >= 12) ? self.decodeBase64UTF8(parts[11]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
-            let foldableFlag = (parts.count >= 13) ? (parts[12] == "1") : self.phoneIsFoldable
-            let readyFlag = (parts.count >= 14) ? (parts[13] == "1") : self.phoneRemoteReady
-            let prefModeVal = (parts.count >= 15) ? ((parts[14] == "0") ? 0 : 2) : self.phonePreferredMode
-
-            var profileChanged = false
-            if !devNameDecoded.isEmpty && devNameDecoded != self.phoneDeviceName {
-                self.phoneDeviceName = devNameDecoded
-                profileChanged = true
-            }
-            if parts.count >= 13 && foldableFlag != self.phoneIsFoldable {
-                self.phoneIsFoldable = foldableFlag
-                profileChanged = true
-            }
-            let readyOrModeChanged = (readyFlag != self.phoneRemoteReady || prefModeVal != self.phonePreferredMode)
-            self.phoneRemoteReady = readyFlag
-            self.phonePreferredMode = prefModeVal
-            if self.wfdSession == nil {
-                self.selectedWfdMode = prefModeVal
+            let foldableProvided = (parts.count >= 13)
+            let foldableVal = foldableProvided ? (parts[12] == "1") : false
+            let readyProvided = (parts.count >= 14)
+            let readyVal = readyProvided ? (parts[13] == "1") : false
+            let prefModeProvided = (parts.count >= 15)
+            let prefModeVal = prefModeProvided ? ((parts[14] == "0") ? 0 : 2) : 2
+            var livePanelSize: NSSize? = nil
+            if parts.count >= 16 {
+                let dimParts = parts[15].components(separatedBy: "x")
+                if dimParts.count == 2,
+                   let pw = Double(dimParts[0]), let ph = Double(dimParts[1]),
+                   pw >= 320 && ph >= 320 {
+                    livePanelSize = NSSize(width: pw, height: ph)
+                }
             }
 
-            self.phoneBatteryPercent = batt
-            self.phoneIsCharging = charging
-            self.phoneDndActive = dnd
-            self.phoneHotspotActive = hotspot
-            self.phoneMediaTitle = mTitle
-            self.phoneMediaArtist = mArtist
-            if profileChanged {
-                DispatchQueue.main.async {
+            // Mutate all UI/Continuity properties strictly on the Main Thread (eliminates Swift String/Bool data races)
+            DispatchQueue.main.async {
+                self.lastPhoneSeenTimestamp = now
+                self.hasEverConnectedPhone = true
+                self.didTriggerProximityLock = false
+                self.phoneDaemonAlive = true
+
+                var profileChanged = false
+                if !devNameDecoded.isEmpty && devNameDecoded != self.phoneDeviceName {
+                    self.phoneDeviceName = devNameDecoded
+                    profileChanged = true
+                }
+                if foldableProvided && foldableVal != self.phoneIsFoldable {
+                    self.phoneIsFoldable = foldableVal
+                    profileChanged = true
+                }
+                let nextReady = readyProvided ? readyVal : self.phoneRemoteReady
+                let nextMode = prefModeProvided ? prefModeVal : self.phonePreferredMode
+                let readyOrModeChanged = (nextReady != self.phoneRemoteReady || nextMode != self.phonePreferredMode)
+                self.phoneRemoteReady = nextReady
+                self.phonePreferredMode = nextMode
+                if self.wfdSession == nil {
+                    self.selectedWfdMode = nextMode
+                }
+
+                self.phoneBatteryPercent = batt
+                self.phoneIsCharging = charging
+                self.phoneDndActive = dnd
+                self.phoneHotspotActive = hotspot
+                self.phoneMediaTitle = mTitle
+                self.phoneMediaArtist = mArtist
+
+                // Auto-resize active Phone Mirror window when phone physically folds, unfolds, or rotates
+                if let newPanel = livePanelSize,
+                   self.wfdSession?.wfdMode == 0,
+                   let v = self.dexView, v.isPhoneMirrorMode,
+                   let win = self.dexWindow,
+                   (abs(self.phoneLogicalSize.width - newPanel.width) > 20 || abs(self.phoneLogicalSize.height - newPanel.height) > 20) {
+                    self.phoneLogicalSize = newPanel
+                    if self.phoneIsFoldable {
+                        let isSquareOrWideInner = min(newPanel.width, newPanel.height) >= 1600
+                        if isSquareOrWideInner != self.selectedFoldInnerScreen {
+                            self.selectedFoldInnerScreen = isSquareOrWideInner
+                            self.updateToggleUI()
+                        }
+                    }
+                    v.phoneDisplayWidth = newPanel.width
+                    v.phoneDisplayHeight = newPanel.height
+                    v.needsLayout = true
+                    v.layoutSubtreeIfNeeded()
+                    let ideal = self.phoneMirrorWindowSize(for: newPanel)
+                    let curFrame = win.frame
+                    win.setContentSize(ideal)
+                    let newFrame = win.frame
+                    win.setFrameOrigin(NSPoint(
+                        x: curFrame.midX - (newFrame.width / 2.0),
+                        y: curFrame.midY - (newFrame.height / 2.0)
+                    ))
+                }
+
+                if profileChanged {
                     self.rebuildMenuBarMenu()
                     self.updateToggleUI()
                     self.setupNativeNotifications()
+                } else if readyOrModeChanged {
+                    self.updateToggleUI()
+                } else {
+                    self.updateMenuBarUI()
                 }
-            } else if readyOrModeChanged {
-                self.updateToggleUI()
-            } else {
-                self.updateMenuBarUI()
-            }
 
-            DispatchQueue.main.async {
                 if !pendingNotifB64.isEmpty {
                     let notifPayload = self.decodeBase64UTF8(pendingNotifB64)
                     if !notifPayload.isEmpty {
@@ -5006,7 +5645,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.phoneCallState = callSt
                 self.phoneCallerNumber = caller
                 self.lastPresentedCallState = callSt
-                if callSt == 1 && prevCall != 1 {
+                if callSt == 1 && prevCall != 1 && !self.isPresentingCallAlert {
                     self.presentIncomingCallAlert(caller: caller)
                 }
             }
@@ -5020,7 +5659,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func fetchPhoneAppIconPNGSync(pkg: String) -> Data? {
         guard !pkg.isEmpty else { return nil }
-        if let cached = appIconPNGCache[pkg] { return cached }
+        iconCacheLock.lock()
+        let cached = appIconPNGCache[pkg]
+        iconCacheLock.unlock()
+        if let c = cached { return c }
+
         let pkgBytes = Array(pkg.utf8)
         for host in daemonTargetHosts() {
             let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 1)
@@ -5028,18 +5671,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 defer { close(fd) }
                 var tv = timeval(tv_sec: 0, tv_usec: 350_000)
                 setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-                var hdr = [UInt8]()
-                hdr.append(contentsOf: Array("GICO".utf8))
+                guard let authHdr = SamportCrypto.shared.buildTcpAuthPreamble(innerMagic: "GICO") else { continue }
+                var hdr = authHdr
                 var pkgLenBE = UInt32(pkgBytes.count).bigEndian
                 withUnsafeBytes(of: &pkgLenBE) { hdr.append(contentsOf: $0) }
                 hdr.append(contentsOf: pkgBytes)
                 guard sendAll(fd: fd, bytes: hdr) else { continue }
-                guard let statusBytes = recvExact(fd: fd, count: 4, isRunning: { true }),
+                guard let statusBytes = recvExact(fd: fd, count: 4, retryOnTimeout: false, isRunning: { true }),
                       String(bytes: statusBytes, encoding: .utf8) == "OKIM" else { continue }
-                guard let lenBytes = recvExact(fd: fd, count: 4, isRunning: { true }) else { continue }
+                guard let lenBytes = recvExact(fd: fd, count: 4, retryOnTimeout: false, isRunning: { true }) else { continue }
                 let length = (Int(lenBytes[0]) << 24) | (Int(lenBytes[1]) << 16) | (Int(lenBytes[2]) << 8) | Int(lenBytes[3])
                 guard length > 32 && length <= 512 * 1024 else { continue }
-                guard let pngBytes = recvExact(fd: fd, count: length, isRunning: { true }) else { continue }
+                guard let pngBytes = recvExact(fd: fd, count: length, retryOnTimeout: false, isRunning: { true }) else { continue }
                 return Data(pngBytes)
             }
         }
@@ -5092,15 +5735,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
 
         if !pkg.isEmpty {
-            if let cached = appIconPNGCache[pkg] {
+            iconCacheLock.lock()
+            let cached = appIconPNGCache[pkg]
+            iconCacheLock.unlock()
+            if let cached = cached {
                 presentBanner(cached)
             } else {
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     let fetched = self?.fetchPhoneAppIconPNGSync(pkg: pkg)
-                    DispatchQueue.main.async {
-                        if let data = fetched {
-                            self?.appIconPNGCache[pkg] = data
+                    if let self = self, let data = fetched {
+                        self.iconCacheLock.lock()
+                        if self.appIconPNGCache.count >= 80 {
+                            self.appIconPNGCache.removeAll()
                         }
+                        self.appIconPNGCache[pkg] = data
+                        self.iconCacheLock.unlock()
+                    }
+                    DispatchQueue.main.async {
                         presentBanner(fetched)
                     }
                 }
@@ -5112,7 +5763,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func processIncomingHandoffUrl(b64Url: String) {
         let urlStr = decodeBase64UTF8(b64Url).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !urlStr.isEmpty else { return }
+        // Strictly restrict handoff to http:// and https:// URLs only (blocks file://, smb://, custom URI schemes)
+        guard SamportCrypto.isValidHttpUrl(urlStr), let url = URL(string: urlStr) else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if urlStr == lastHandoffUrl && (now - lastHandoffTimestamp) < 4.0 {
             return
@@ -5120,7 +5772,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         lastHandoffUrl = urlStr
         lastHandoffTimestamp = now
 
-        guard let url = URL(string: urlStr) else { return }
         NSWorkspace.shared.open(url)
         showFloatingToastBanner(
             title: tr("Đã mở liên kết", "Opened Link"),
@@ -5132,6 +5783,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func presentIncomingCallAlert(caller: String) {
+        guard !isPresentingCallAlert else { return }
+        isPresentingCallAlert = true
+        defer { isPresentingCallAlert = false }
         let displayCaller = caller.isEmpty ? tr("Số đang gọi đến", "Incoming Caller") : caller
         let alert = NSAlert()
         alert.alertStyle = .informational
@@ -5172,13 +5826,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 defer { close(fd) }
                 var tv = timeval(tv_sec: 5, tv_usec: 0)
                 setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-                guard sendAll(fd: fd, bytes: Array(magic4.utf8)) else { continue }
-                guard let statusBytes = recvExact(fd: fd, count: 4, isRunning: { true }),
+                guard let authHdr = SamportCrypto.shared.buildTcpAuthPreamble(innerMagic: magic4),
+                      sendAll(fd: fd, bytes: authHdr) else { continue }
+                guard let statusBytes = recvExact(fd: fd, count: 4, retryOnTimeout: false, isRunning: { true }),
                       String(bytes: statusBytes, encoding: .utf8) == "OKIM" else { continue }
-                guard let lenBytes = recvExact(fd: fd, count: 4, isRunning: { true }) else { continue }
+                guard let lenBytes = recvExact(fd: fd, count: 4, retryOnTimeout: false, isRunning: { true }) else { continue }
                 let length = (Int(lenBytes[0]) << 24) | (Int(lenBytes[1]) << 16) | (Int(lenBytes[2]) << 8) | Int(lenBytes[3])
                 guard length > 64 && length <= 35 * 1024 * 1024 else { continue }
-                guard let imgBytes = recvExact(fd: fd, count: length, isRunning: { true }) else { continue }
+                guard let imgBytes = recvExact(fd: fd, count: length, retryOnTimeout: false, isRunning: { true }) else { continue }
                 return Data(imgBytes)
             }
         }
@@ -5204,10 +5859,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 return
             }
             DispatchQueue.main.async {
+                // Write a single NSPasteboardItem with PNG (+ TIFF representation) so Cmd+V never pastes 2 duplicate images
                 let pb = NSPasteboard.general
                 pb.clearContents()
-                pb.setData(pngData, forType: .png)
-                pb.writeObjects([img])
+                let item = NSPasteboardItem()
+                item.setData(pngData, forType: .png)
+                if let tiff = img.tiffRepresentation {
+                    item.setData(tiff, forType: .tiff)
+                }
+                pb.writeObjects([item])
                 self.statusLabel?.stringValue = self.tr("Đã copy ảnh chụp màn hình \(dev)", "\(dev) screenshot copied")
                 self.statusLabel?.textColor = .systemGreen
                 self.showFloatingToastBanner(
@@ -5284,8 +5944,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 4)
                 if fd >= 0 {
                     defer { close(fd) }
-                    var hdr = [UInt8]()
-                    hdr.append(contentsOf: Array("PIMG".utf8))
+                    guard let authHdr = SamportCrypto.shared.buildTcpAuthPreamble(innerMagic: "PIMG") else { continue }
+                    var hdr = authHdr
                     var lenBE = UInt32(pngData.count).bigEndian
                     withUnsafeBytes(of: &lenBE) { hdr.append(contentsOf: $0) }
                     guard sendAll(fd: fd, bytes: hdr),
@@ -5390,7 +6050,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let b64 = String(resp.dropFirst("BROWSER_URL:".count))
             let urlStr = self.decodeBase64UTF8(b64).trimmingCharacters(in: .whitespacesAndNewlines)
             DispatchQueue.main.async {
-                if !urlStr.isEmpty, let url = URL(string: urlStr) {
+                if SamportCrypto.isValidHttpUrl(urlStr), let url = URL(string: urlStr) {
                     NSWorkspace.shared.open(url)
                     self.showFloatingToastBanner(
                         title: self.tr("Đã mở trang web từ \(dev) lên Mac", "Opened Web Page from \(dev) on Mac"),
@@ -5470,9 +6130,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 if self.wfdSession == nil {
-                    self.selectedWfdMode = 0
-                    self.updateToggleUI()
-                    self.startDeXSession()
+                    if self.phoneRemoteReady {
+                        self.startDeXSession()
+                    } else {
+                        self.window?.makeKeyAndOrderFront(nil)
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
                 } else {
                     self.dexWindow?.makeKeyAndOrderFront(nil)
                     NSApp.activate(ignoringOtherApps: true)
@@ -5526,13 +6189,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if let png = appIconPNG, png.count > 32 {
                 let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory())
                     .appendingPathComponent("samport_icon_\(UUID().uuidString).png")
-                if (try? png.write(to: tmpURL)) != nil,
-                   let att = try? UNNotificationAttachment(
-                       identifier: "appIcon",
-                       url: tmpURL,
-                       options: [UNNotificationAttachmentOptionsTypeHintKey: "public.png"]
-                   ) {
-                    content.attachments = [att]
+                if (try? png.write(to: tmpURL)) != nil {
+                    if let att = try? UNNotificationAttachment(
+                        identifier: "appIcon",
+                        url: tmpURL,
+                        options: [UNNotificationAttachmentOptionsTypeHintKey: "public.png"]
+                    ) {
+                        content.attachments = [att]
+                    } else {
+                        try? FileManager.default.removeItem(at: tmpURL)
+                    }
                 }
             }
 

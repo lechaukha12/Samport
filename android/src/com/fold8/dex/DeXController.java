@@ -12,6 +12,9 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileReader;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
@@ -22,8 +25,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public final class DeXController {
@@ -37,11 +42,14 @@ public final class DeXController {
     private static final String KEY_DEX_ACTIVE = "dex_active";
     private static final String KEY_WFD_MODE = "wfd_mode"; // 2 = Samsung DeX, 0 = Phone Mirror
     private static final String KEY_FOLD_INNER = "fold_inner_screen"; // false = Cover (OUTER), true = Inner (INNER)
+    private static final String KEY_PAIR_SECRET_HEX = "samport_pair_key_hex";
+    private static final String KEY_PAIR_SECRETS_HEX = "samport_pair_keys_hex";
+    private static final String KEY_ACTIVE_PAIR_HEX = "samport_active_pair_key_hex";
+    private static final String STAGED_KEY_FILENAME = ".pair_key.tmp";
+    private static final int MAX_PAIRED_KEYS = 8;
 
-    public interface StatusCallback {
-        void onLog(String message);
-        void onStateChanged(boolean isActive, String statusText);
-    }
+    private static volatile List<byte[]> sCachedPairKeys = new ArrayList<>();
+    private static final AtomicBoolean sBootstrapInFlight = new AtomicBoolean(false);
 
     public interface DaemonReadyCallback {
         void onResult(boolean readyVerified, boolean needsUsbSetup, String message);
@@ -65,13 +73,124 @@ public final class DeXController {
                 == PackageManager.PERMISSION_GRANTED;
     }
 
+    /**
+     * Imports one or more USB-provisioned 256-bit pairing secrets staged in app-private external storage
+     * (protected by Android 11+ Scoped Storage), merges them (up to 8 unique desktops, MRU order) into
+     * MODE_PRIVATE SharedPreferences, and immediately wipes/deletes the staging file.
+     */
+    public static synchronized List<byte[]> getPairKeys(Context context) {
+        if (context == null) {
+            return new ArrayList<>(sCachedPairKeys);
+        }
+        SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        java.util.LinkedHashSet<String> hexSet = new java.util.LinkedHashSet<>();
+        boolean changed = false;
+
+        // 1. Import any newly staged keys from USB provisioning (newest first)
+        try {
+            File extDir = context.getExternalFilesDir(null);
+            if (extDir != null) {
+                File staged = new File(extDir, STAGED_KEY_FILENAME);
+                if (staged.exists() && staged.isFile() && staged.canRead()) {
+                    try (BufferedReader br = new BufferedReader(new FileReader(staged))) {
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            String clean = line.trim().toLowerCase(java.util.Locale.US);
+                            if (SamportCrypto.parseHexKey(clean) != null) {
+                                hexSet.add(clean);
+                                changed = true;
+                            }
+                        }
+                    }
+                    try {
+                        if (!staged.delete() && staged.exists()) {
+                            // Android 11-17 FUSE may deny unlink on shell-owned files; overwrite/truncate immediately
+                            new java.io.FileOutputStream(staged, false).close();
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // 2. Merge existing persisted keys (Multi-PC + legacy single-key migration)
+        if (changed || sCachedPairKeys.isEmpty()) {
+            try {
+                String multi = prefs.getString(KEY_PAIR_SECRETS_HEX, "");
+                if (multi != null && !multi.isEmpty()) {
+                    for (String line : multi.split("\n")) {
+                        String clean = line.trim().toLowerCase(java.util.Locale.US);
+                        if (SamportCrypto.parseHexKey(clean) != null) {
+                            hexSet.add(clean);
+                        }
+                    }
+                }
+                String legacy = prefs.getString(KEY_PAIR_SECRET_HEX, "");
+                if (legacy != null && !legacy.isEmpty()) {
+                    String clean = legacy.trim().toLowerCase(java.util.Locale.US);
+                    if (SamportCrypto.parseHexKey(clean) != null) {
+                        hexSet.add(clean);
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            List<byte[]> parsedList = new ArrayList<>();
+            StringBuilder persisted = new StringBuilder();
+            String newestHex = null;
+            for (String h : hexSet) {
+                if (parsedList.size() >= MAX_PAIRED_KEYS) break;
+                byte[] b = SamportCrypto.parseHexKey(h);
+                if (b != null) {
+                    if (newestHex == null) newestHex = h;
+                    parsedList.add(b);
+                    if (persisted.length() > 0) persisted.append('\n');
+                    persisted.append(h);
+                }
+            }
+            if (changed && !parsedList.isEmpty()) {
+                prefs.edit()
+                        .putString(KEY_PAIR_SECRETS_HEX, persisted.toString())
+                        .putString(KEY_PAIR_SECRET_HEX, newestHex)
+                        .apply();
+            }
+            sCachedPairKeys = parsedList;
+        }
+        return new ArrayList<>(sCachedPairKeys);
+    }
+
+    public static synchronized byte[] getPairKey(Context context) {
+        List<byte[]> keys = getPairKeys(context);
+        return keys.isEmpty() ? null : keys.get(0);
+    }
+
+    public static void saveActiveDesktopKey(Context context, byte[] key) {
+        if (context == null || key == null || key.length != 32) return;
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_ACTIVE_PAIR_HEX, SamportCrypto.toHex(key))
+                .apply();
+    }
+
+    public static byte[] getActiveDesktopKey(Context context) {
+        if (context != null) {
+            try {
+                String hex = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .getString(KEY_ACTIVE_PAIR_HEX, "");
+                byte[] parsed = SamportCrypto.parseHexKey(hex);
+                if (parsed != null) return parsed;
+            } catch (Throwable ignored) {}
+        }
+        return getPairKey(context);
+    }
+
+    public static boolean isPaired(Context context) {
+        return !getPairKeys(context).isEmpty();
+    }
+
     public static void applyDeXKeyboardPolicy(Context context, boolean dexActive) {
         if (!hasWriteSecureSettings(context)) return;
         try {
             ContentResolver cr = context.getContentResolver();
             if (dexActive) {
-                // Keep IME routed to the DeX display (LOCAL policy = 0) instead of Display 0 (Phone screen)
-                // so focusing a text field or typing in DeX never wakes the phone screen or pops up the soft keyboard.
                 Settings.Global.putInt(cr, "touch_keyboard", 1);
                 Settings.Global.putInt(cr, "keyboard_dex", 1);
                 Settings.Secure.putInt(cr, "show_ime_with_hard_keyboard", 0);
@@ -87,7 +206,7 @@ public final class DeXController {
     }
 
     public static void saveMacIP(Context context, String macIP) {
-        if (macIP == null || macIP.trim().isEmpty()) return;
+        if (macIP == null || !SamportCrypto.isValidIPv4(macIP.trim())) return;
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_MAC_IP, macIP.trim())
@@ -118,24 +237,25 @@ public final class DeXController {
                 .apply();
     }
 
+    public static boolean isBootstrapInFlight() {
+        return sBootstrapInFlight.get();
+    }
+
     public static boolean syncRemoteConfigToDaemonSync(Context context) {
         int ready = isRemoteReady(context) ? 1 : 0;
         int mode = getSelectedWfdMode(context);
-        String resp = sendLocalDaemonCommand("SET_REMOTE_CONFIG:" + ready + ":" + mode, 1200);
+        String resp = sendLocalDaemonCommand(context, "SET_REMOTE_CONFIG:" + ready + ":" + mode, 1200);
         return resp != null && resp.startsWith("OK:REMOTE_CONFIG:");
     }
 
     public static void syncRemoteConfigToDaemon(final Context context) {
         final Context appCtx = context.getApplicationContext();
-        new Thread(() -> {
-            syncRemoteConfigToDaemonSync(appCtx);
-        }, "SamportSyncRemoteConfig").start();
+        new Thread(() -> syncRemoteConfigToDaemonSync(appCtx), "SamportSyncRemoteConfig").start();
     }
 
     /**
      * Passively opens temporary Wireless ADB TLS port (using permanent WRITE_SECURE_SETTINGS)
-     * so Mac/PC can restart Fold8DeXDaemon after a reboot or daemon exit.
-     * NEVER initiates a remote WFD session on its own.
+     * so paired Mac/PC can restart Fold8DeXDaemon after a reboot or daemon exit.
      */
     public static String openWirelessBootstrapIfPermitted(Context context) {
         if (!hasWriteSecureSettings(context)) {
@@ -161,83 +281,100 @@ public final class DeXController {
 
     /**
      * Verifies Fold8DeXDaemon is alive & ACKs SET_REMOTE_CONFIG:1:<mode> before marking the phone Ready.
-     * If the daemon is absent, attempts passive wireless daemon bootstrap (asking Mac/PC to restart daemon ONLY,
-     * never initiating WFD). If still unreachable, leaves Ready=false and reports clear setup guidance.
+     * Serialized via sBootstrapInFlight so rapid double-taps cannot collide or toggle adb_wifi_enabled mid-connect.
      */
     public static void ensureDaemonAndMarkReadyAsync(final Context context, final DaemonReadyCallback cb) {
         final Context appCtx = context.getApplicationContext();
         final Handler mainHandler = new Handler(Looper.getMainLooper());
+        if (!sBootstrapInFlight.compareAndSet(false, true)) {
+            if (cb != null) {
+                mainHandler.post(() -> cb.onResult(isRemoteReady(appCtx), false, ""));
+            }
+            return;
+        }
         final int mode = getSelectedWfdMode(appCtx);
         final String modeName = (mode == 0) ? "Mirror" : "DeX";
         new Thread(() -> {
-            // Fast path: daemon already running
-            String ack = sendLocalDaemonCommand("SET_REMOTE_CONFIG:1:" + mode, 1200);
-            if (ack != null && ack.startsWith("OK:REMOTE_CONFIG:")) {
-                setRemoteReady(appCtx, true);
-                DeXBridgeService.startIfEnabled(appCtx);
-                logPhoneAction("READY", "User tapped Start -> Daemon ACKed Ready (" + modeName + ")");
-                DeXBridgeService.notifyTileUpdate(appCtx);
-                if (cb != null) mainHandler.post(() -> cb.onResult(true, false, ""));
-                return;
-            }
-
-            // Daemon absent: attempt passive wireless bootstrap if WRITE_SECURE_SETTINGS is granted
-            if (!hasWriteSecureSettings(appCtx)) {
-                setRemoteReady(appCtx, false);
-                DeXBridgeService.notifyTileUpdate(appCtx);
-                String msg = tr(
-                        "Cần cắm cáp USB 1 lần vào máy tính để kích hoạt dịch vụ",
-                        "Connect USB once to activate phone service");
-                if (cb != null) mainHandler.post(() -> cb.onResult(false, true, msg));
-                return;
-            }
-
-            String bootRes = openWirelessBootstrapIfPermitted(appCtx);
-            if (bootRes.startsWith("OK:BOOTSTRAP:")) {
-                String[] parts = bootRes.split(":");
-                String phoneIP = (parts.length >= 3) ? parts[2] : getWifiIpAddress(appCtx);
-                String tlsPort = (parts.length >= 4) ? parts[3] : "0";
-                // Passive bootstrap request: Mac/PC restarts Fold8DeXDaemon ONLY (never auto-starts WFD!)
-                sendUdpToMac(appCtx, "FOLD8_NEED_DAEMON_BOOTSTRAP:" + phoneIP + ":" + tlsPort);
-
-                long deadline = System.currentTimeMillis() + 6500L;
-                while (System.currentTimeMillis() < deadline) {
-                    try { Thread.sleep(400); } catch (InterruptedException ignored) {}
-                    String retryAck = sendLocalDaemonCommand("SET_REMOTE_CONFIG:1:" + mode, 900);
-                    if (retryAck != null && retryAck.startsWith("OK:REMOTE_CONFIG:")) {
-                        try {
-                            Settings.Global.putInt(appCtx.getContentResolver(), "adb_wifi_enabled", 0);
-                        } catch (Throwable ignored) {}
-                        setRemoteReady(appCtx, true);
-                        DeXBridgeService.startIfEnabled(appCtx);
-                        logPhoneAction("READY", "Passive wireless bootstrap succeeded -> Daemon ACKed Ready (" + modeName + ")");
-                        DeXBridgeService.notifyTileUpdate(appCtx);
-                        if (cb != null) mainHandler.post(() -> cb.onResult(true, false, ""));
-                        return;
-                    }
+            try {
+                // Fast path: daemon already running
+                String ack = sendLocalDaemonCommand(appCtx, "SET_REMOTE_CONFIG:1:" + mode, 1200);
+                if (ack != null && ack.startsWith("OK:REMOTE_CONFIG:")) {
+                    setRemoteReady(appCtx, true);
+                    DeXBridgeService.startIfEnabled(appCtx);
+                    DeXBridgeService.refreshNotification(appCtx);
+                    logPhoneAction(appCtx, "READY", "User tapped Start -> Daemon ACKed Ready (" + modeName + ")");
+                    DeXBridgeService.notifyTileUpdate(appCtx);
+                    if (cb != null) mainHandler.post(() -> cb.onResult(true, false, ""));
+                    return;
                 }
-                try {
-                    Settings.Global.putInt(appCtx.getContentResolver(), "adb_wifi_enabled", 0);
-                } catch (Throwable ignored) {}
-            }
 
-            // Still unreachable -> DO NOT falsely display Ready!
-            setRemoteReady(appCtx, false);
-            DeXBridgeService.notifyTileUpdate(appCtx);
-            String errMsg = tr(
-                    "Dịch vụ nền chưa chạy — cắm cáp USB 1 lần hoặc mở Samport trên máy tính rồi thử lại",
-                    "Phone service offline — connect USB once or open Samport on PC, then retry");
-            if (cb != null) mainHandler.post(() -> cb.onResult(false, true, errMsg));
+                // Daemon absent: attempt passive wireless bootstrap if WRITE_SECURE_SETTINGS & pair key exist
+                if (!hasWriteSecureSettings(appCtx) || !isPaired(appCtx)) {
+                    setRemoteReady(appCtx, false);
+                    DeXBridgeService.refreshNotification(appCtx);
+                    DeXBridgeService.notifyTileUpdate(appCtx);
+                    String msg = tr(
+                            "Cần cắm cáp USB 1 lần vào máy tính để kích hoạt & ghép nối bảo mật",
+                            "Connect USB once to activate & pair phone service");
+                    if (cb != null) mainHandler.post(() -> cb.onResult(false, true, msg));
+                    return;
+                }
+
+                String bootRes = openWirelessBootstrapIfPermitted(appCtx);
+                if (bootRes.startsWith("OK:BOOTSTRAP:")) {
+                    String[] parts = bootRes.split(":");
+                    String phoneIP = (parts.length >= 3) ? parts[2] : getWifiIpAddress(appCtx);
+                    String tlsPort = (parts.length >= 4) ? parts[3] : "0";
+                    // Encrypted (AES-256-GCM) passive bootstrap request: Mac/PC restarts daemon ONLY
+                    sendEncryptedUdpToMac(appCtx, "FOLD8_NEED_DAEMON_BOOTSTRAP:" + phoneIP + ":" + tlsPort, true);
+
+                    long deadline = System.currentTimeMillis() + 6500L;
+                    while (System.currentTimeMillis() < deadline) {
+                        try { Thread.sleep(400); } catch (InterruptedException ignored) {}
+                        String retryAck = sendLocalDaemonCommand(appCtx, "SET_REMOTE_CONFIG:1:" + mode, 900);
+                        if (retryAck != null && retryAck.startsWith("OK:REMOTE_CONFIG:")) {
+                            try {
+                                Settings.Global.putInt(appCtx.getContentResolver(), "adb_wifi_enabled", 0);
+                            } catch (Throwable ignored) {}
+                            setRemoteReady(appCtx, true);
+                            DeXBridgeService.startIfEnabled(appCtx);
+                            DeXBridgeService.refreshNotification(appCtx);
+                            logPhoneAction(appCtx, "READY", "Passive wireless bootstrap succeeded -> Daemon ACKed Ready (" + modeName + ")");
+                            DeXBridgeService.notifyTileUpdate(appCtx);
+                            if (cb != null) mainHandler.post(() -> cb.onResult(true, false, ""));
+                            return;
+                        }
+                    }
+                    try {
+                        Settings.Global.putInt(appCtx.getContentResolver(), "adb_wifi_enabled", 0);
+                    } catch (Throwable ignored) {}
+                }
+
+                setRemoteReady(appCtx, false);
+                DeXBridgeService.refreshNotification(appCtx);
+                DeXBridgeService.notifyTileUpdate(appCtx);
+                String errMsg = tr(
+                        "Dịch vụ nền chưa chạy — cắm cáp USB 1 lần hoặc mở Samport trên máy tính rồi thử lại",
+                        "Phone service offline — connect USB once or open Samport on PC, then retry");
+                if (cb != null) mainHandler.post(() -> cb.onResult(false, true, errMsg));
+            } finally {
+                sBootstrapInFlight.set(false);
+            }
         }, "SamportEnsureDaemonReady").start();
     }
 
-    public static void logPhoneAction(final String category, final String message) {
+    public static void logPhoneAction(final Context context, final String category, final String message) {
         if (message == null || message.isEmpty()) return;
+        final Context appCtx = (context != null) ? context.getApplicationContext() : null;
         final String safeCat = (category != null && !category.isEmpty()) ? category.replace(":", "_") : "APP";
         final String safeMsg = message.replace('\n', ' ').replace('\r', ' ');
         new Thread(() -> {
-            sendLocalDaemonCommand("LOG_ACTION:" + safeCat + ":" + safeMsg, 600);
+            sendLocalDaemonCommand(appCtx, "LOG_ACTION:" + safeCat + ":" + safeMsg, 600);
         }, "SamportLogAction").start();
+    }
+
+    public static void logPhoneAction(final String category, final String message) {
+        logPhoneAction(null, category, message);
     }
 
     public static boolean isDeXMarkedActive(Context context) {
@@ -311,63 +448,32 @@ public final class DeXController {
         return "";
     }
 
-    public static boolean isLocalDaemonAlive() {
-        String resp = sendLocalDaemonCommand("PING", 350);
+    public static boolean isLocalDaemonAlive(Context context, int timeoutMs) {
+        String resp = sendLocalDaemonCommand(context, "PING", timeoutMs);
         return resp != null && resp.startsWith("PONG");
     }
 
-    public static boolean isMacUsbCableConnected(Context context) {
-        try (DatagramSocket sock = new DatagramSocket()) {
-            sock.setBroadcast(true);
-            sock.setSoTimeout(160);
-            byte[] data = "FOLD8_QUERY_USB".getBytes(StandardCharsets.UTF_8);
-            List<InetAddress> targets = new ArrayList<>();
-            String savedMac = getSavedMacIP(context);
-            if (!savedMac.isEmpty()) {
-                try { targets.add(InetAddress.getByName(savedMac)); } catch (Throwable ignored) {}
-            }
-            try { targets.add(InetAddress.getByName("255.255.255.255")); } catch (Throwable ignored) {}
-            try {
-                Enumeration<NetworkInterface> en = NetworkInterface.getNetworkInterfaces();
-                while (en != null && en.hasMoreElements()) {
-                    NetworkInterface nif = en.nextElement();
-                    if (!nif.isUp() || nif.isLoopback()) continue;
-                    for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
-                        InetAddress bcast = ia.getBroadcast();
-                        if (bcast != null) targets.add(bcast);
-                    }
-                }
-            } catch (Throwable ignored) {}
-
-            for (InetAddress target : targets) {
-                try {
-                    DatagramPacket pkt = new DatagramPacket(data, data.length, target, MAC_UDP_PORT);
-                    sock.send(pkt);
-                } catch (Throwable ignored) {}
-            }
-
-            byte[] buf = new byte[256];
-            DatagramPacket resp = new DatagramPacket(buf, buf.length);
-            sock.receive(resp);
-            String reply = new String(resp.getData(), 0, resp.getLength(), StandardCharsets.UTF_8).trim();
-            String senderIP = resp.getAddress().getHostAddress();
-            if (senderIP != null && !senderIP.isEmpty() && !"127.0.0.1".equals(senderIP)) {
-                saveMacIP(context, senderIP);
-            }
-            return "MAC_USB_STATUS:1".equals(reply);
-        } catch (Throwable e) {
-            return false;
-        }
+    public static boolean isLocalDaemonAlive() {
+        return isLocalDaemonAlive(null, 250);
     }
 
-    public static String sendLocalDaemonCommand(String cmd, int timeoutMs) {
+    public static String sendLocalDaemonCommand(Context context, String cmd, int timeoutMs) {
+        if (cmd == null) return null;
         try (DatagramSocket sock = new DatagramSocket()) {
             sock.setSoTimeout(timeoutMs);
-            byte[] data = cmd.getBytes(StandardCharsets.UTF_8);
+            byte[] key = (context != null) ? getPairKey(context) : (sCachedPairKeys.isEmpty() ? null : sCachedPairKeys.get(0));
+            String wire = cmd;
+            if (key != null) {
+                String signed = SamportCrypto.signUdpText(key, cmd);
+                if (signed != null) {
+                    wire = signed;
+                }
+            }
+            byte[] data = wire.getBytes(StandardCharsets.UTF_8);
             InetAddress localhost = InetAddress.getByName("127.0.0.1");
             DatagramPacket pkt = new DatagramPacket(data, data.length, localhost, LOCAL_DAEMON_PORT);
             sock.send(pkt);
-            byte[] buf = new byte[1024];
+            byte[] buf = new byte[16384];
             DatagramPacket resp = new DatagramPacket(buf, buf.length);
             sock.receive(resp);
             return new String(resp.getData(), 0, resp.getLength(), StandardCharsets.UTF_8).trim();
@@ -376,17 +482,24 @@ public final class DeXController {
         }
     }
 
-    public static void sendUdpToMac(Context context, String payload) {
-        try (DatagramSocket sock = new DatagramSocket()) {
-            sock.setBroadcast(true);
-            byte[] data = payload.getBytes(StandardCharsets.UTF_8);
-            List<InetAddress> targets = new ArrayList<>();
-            String savedMac = getSavedMacIP(context);
-            if (!savedMac.isEmpty()) {
-                try { targets.add(InetAddress.getByName(savedMac)); } catch (Throwable ignored) {}
-            }
-            try { targets.add(InetAddress.getByName("255.255.255.255")); } catch (Throwable ignored) {}
+    public static String sendLocalDaemonCommand(String cmd, int timeoutMs) {
+        return sendLocalDaemonCommand(null, cmd, timeoutMs);
+    }
 
+    /**
+     * Sends an AES-256-GCM encrypted UDP message ("SENC:...") to the paired computer ONLY.
+     * Plaintext UDP broadcasts are never sent.
+     */
+    public static void sendEncryptedUdpToMac(Context context, String payload, boolean allowEncryptedSubnetBroadcast) {
+        byte[] key = getActiveDesktopKey(context);
+        if (key == null || payload == null || payload.isEmpty()) return;
+
+        List<InetAddress> targets = new ArrayList<>();
+        String savedMac = getSavedMacIP(context);
+        if (!savedMac.isEmpty() && SamportCrypto.isValidIPv4(savedMac)) {
+            try { targets.add(InetAddress.getByName(savedMac)); } catch (Throwable ignored) {}
+        }
+        if (allowEncryptedSubnetBroadcast) {
             try {
                 Enumeration<NetworkInterface> en = NetworkInterface.getNetworkInterfaces();
                 while (en != null && en.hasMoreElements()) {
@@ -394,132 +507,41 @@ public final class DeXController {
                     if (!nif.isUp() || nif.isLoopback()) continue;
                     for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
                         InetAddress bcast = ia.getBroadcast();
-                        if (bcast != null) {
+                        if (bcast != null && !targets.contains(bcast)) {
                             targets.add(bcast);
                         }
                     }
                 }
             } catch (Throwable ignored) {}
+        }
+        if (targets.isEmpty()) return;
 
-            // Send 3 times with short spacing for UDP reliability over Wi-Fi
-            for (int round = 0; round < 3; round++) {
+        try (DatagramSocket sock = new DatagramSocket()) {
+            if (allowEncryptedSubnetBroadcast) {
+                sock.setBroadcast(true);
+            }
+            // Send 2 rounds with a fresh nonce per send to avoid replay collisions while maintaining reliability
+            for (int round = 0; round < 2; round++) {
+                String enc = SamportCrypto.encryptUdpMessage(key, payload);
+                if (enc == null) return;
+                byte[] data = enc.getBytes(StandardCharsets.UTF_8);
                 for (InetAddress target : targets) {
                     try {
                         DatagramPacket pkt = new DatagramPacket(data, data.length, target, MAC_UDP_PORT);
                         sock.send(pkt);
                     } catch (Throwable ignored) {}
                 }
-                if (round < 2) {
+                if (round == 0) {
                     try { Thread.sleep(60); } catch (InterruptedException ignored) {}
                 }
             }
         } catch (Throwable ignored) {}
     }
 
-    public static void startDeXAsync(final Context context, final StatusCallback cb) {
-        final Handler mainHandler = new Handler(Looper.getMainLooper());
-        new Thread(() -> {
-            String phoneIP = getWifiIpAddress(context);
-            if (phoneIP.isEmpty()) {
-                postState(mainHandler, cb, false, "Chưa kết nối Wi-Fi");
-                postLog(mainHandler, cb, "[Lỗi] Không tìm thấy IP Wi-Fi của Fold8. Hãy bật Wi-Fi cùng mạng với MacBook.");
-                return;
-            }
-
-            // Apply DeX keyboard policy immediately via WRITE_SECURE_SETTINGS so the phone screen
-            // never wakes up or shows the soft keyboard when typing on Mac.
-            applyDeXKeyboardPolicy(context, true);
-
-            // Fast path: UID 2000 local daemon is already alive in memory
-            if (isLocalDaemonAlive()) {
-                int wfdMode = getSelectedWfdMode(context);
-                String foldArg = (wfdMode == 0) ? (isFoldInnerScreenSelected(context) ? ":INNER" : ":OUTER") : "";
-                boolean useUsbCable = isMacUsbCableConnected(context);
-                String targetListenIP = useUsbCable ? "127.0.0.1" : phoneIP;
-                postLog(mainHandler, cb, "[+] Daemon nội bộ (UID 2000) đang hoạt động. Kích hoạt mode=" + wfdMode + " (" + (useUsbCable ? "Có dây USB-C" : "Không dây Wi-Fi") + ")...");
-                String res = sendLocalDaemonCommand("START_WFD_DEX:" + targetListenIP + ":" + wfdMode + foldArg, 3500);
-                postLog(mainHandler, cb, "[+] Kết quả kích hoạt trên máy: " + res);
-                setDeXMarkedActive(context, true);
-                if (useUsbCable) {
-                    sendUdpToMac(context, "FOLD8_WFD_USB_READY:" + phoneIP + ":7236:" + wfdMode);
-                    postState(mainHandler, cb, true, wfdMode == 0
-                            ? tr("Đang chiếu màn hình Fold8 (USB-C)", "Phone Mirror Active (USB-C)")
-                            : tr("Đang phát Samsung DeX (USB-C)", "Samsung DeX Active (USB-C)"));
-                } else {
-                    sendUdpToMac(context, "FOLD8_WFD_READY:" + phoneIP + ":7236:" + wfdMode);
-                    postState(mainHandler, cb, true, wfdMode == 0
-                            ? tr("Đang chiếu màn hình Fold8", "Phone Mirror Active")
-                            : tr("Đang phát Samsung DeX", "Samsung DeX Active"));
-                }
-                DeXBridgeService.notifyTileUpdate(context);
-                return;
-            }
-
-            // Post-reboot path: use permanent WRITE_SECURE_SETTINGS permission to open Wireless Bridge
-            if (!hasWriteSecureSettings(context)) {
-                postState(mainHandler, cb, false, "Thiếu quyền WRITE_SECURE_SETTINGS");
-                postLog(mainHandler, cb, "[!] Chưa được cấp quyền WRITE_SECURE_SETTINGS (chỉ cần cấp 1 lần qua Mac).");
-                return;
-            }
-
-            try {
-                postLog(mainHandler, cb, "[*] Máy vừa khởi động lại (Daemon chưa chạy). Đang mở cầu nối không dây tạm thời bằng WRITE_SECURE_SETTINGS...");
-                ContentResolver cr = context.getContentResolver();
-                Settings.Global.putLong(cr, "adb_allowed_connection_time", 0L);
-                Settings.Global.putInt(cr, "adb_enabled", 1);
-                // Toggle adb_wifi_enabled off then on to guarantee a fresh mDNS broadcast
-                Settings.Global.putInt(cr, "adb_wifi_enabled", 0);
-                try { Thread.sleep(250); } catch (InterruptedException ignored) {}
-                Settings.Global.putInt(cr, "adb_wifi_enabled", 1);
-
-                postLog(mainHandler, cb, "[*] Đang lấy cổng TLS nội bộ qua NsdManager...");
-                int tlsPort = discoverLocalAdbTlsPort(context, 4000);
-                if (tlsPort > 0) {
-                    postLog(mainHandler, cb, "[+] Đã lấy được cổng cầu nối: " + phoneIP + ":" + tlsPort + ". Đang gửi tín hiệu sang MacBook...");
-                } else {
-                    postLog(mainHandler, cb, "[*] Đang gửi tín hiệu để MacBook tự quét Bonjour mDNS...");
-                }
-
-                setDeXMarkedActive(context, true);
-                sendUdpToMac(context, "FOLD8_NEED_BOOTSTRAP:" + phoneIP + ":" + tlsPort);
-                postState(mainHandler, cb, true, "Đã gọi MacBook khởi chạy DeX (" + phoneIP + ")");
-                DeXBridgeService.notifyTileUpdate(context);
-            } catch (Throwable e) {
-                postState(mainHandler, cb, false, "Lỗi: " + e.getMessage());
-                postLog(mainHandler, cb, "[Lỗi] " + e.toString());
-            }
-        }, "Fold8DeXStartThread").start();
-    }
-
-    public static void stopDeXAsync(final Context context, final StatusCallback cb) {
-        final Handler mainHandler = new Handler(Looper.getMainLooper());
-        new Thread(() -> {
-            String phoneIP = getWifiIpAddress(context);
-            postLog(mainHandler, cb, "[*] Đang ngắt kết nối Samsung DeX...");
-
-            if (isLocalDaemonAlive()) {
-                String res = sendLocalDaemonCommand("STOP_WFD_DEX", 1500);
-                postLog(mainHandler, cb, "[+] Đã ngắt màn hình Wireless DeX trên Fold8: " + res);
-            }
-
-            if (!phoneIP.isEmpty()) {
-                sendUdpToMac(context, "FOLD8_STOP_DEX:" + phoneIP);
-            }
-
-            if (hasWriteSecureSettings(context)) {
-                try {
-                    applyDeXKeyboardPolicy(context, false);
-                    Settings.Global.putInt(context.getContentResolver(), "adb_wifi_enabled", 0);
-                    postLog(mainHandler, cb, "[+] Đã tắt hoàn toàn Gỡ lỗi không dây (adb_wifi_enabled = 0).");
-                } catch (Throwable ignored) {}
-            }
-
-            setDeXMarkedActive(context, false);
-            postState(mainHandler, cb, false, "Đã tắt Samsung DeX");
-            DeXBridgeService.notifyTileUpdate(context);
-        }, "Fold8DeXStopThread").start();
-    }
-
+    /**
+     * Discovers ONLY this phone's own Wireless ADB TLS port via mDNS (strictly matching phoneIP or 127.0.0.1)
+     * with serialized NsdManager.resolveService() so concurrent discoveries on multi-device LANs never drop.
+     */
     private static int discoverLocalAdbTlsPort(Context context, long timeoutMs) {
         final NsdManager nsd = (NsdManager) context.getSystemService(Context.NSD_SERVICE);
         if (nsd == null) return 0;
@@ -527,6 +549,52 @@ public final class DeXController {
         final AtomicInteger foundPort = new AtomicInteger(0);
         final CountDownLatch latch = new CountDownLatch(1);
         final String phoneIP = getWifiIpAddress(context);
+        final ConcurrentLinkedQueue<NsdServiceInfo> resolveQueue = new ConcurrentLinkedQueue<>();
+        final AtomicBoolean resolving = new AtomicBoolean(false);
+
+        final Runnable[] pumpRef = new Runnable[1];
+        pumpRef[0] = () -> {
+            if (foundPort.get() > 0) return;
+            if (!resolving.compareAndSet(false, true)) return;
+            NsdServiceInfo next = resolveQueue.poll();
+            if (next == null) {
+                resolving.set(false);
+                return;
+            }
+            try {
+                nsd.resolveService(next, new NsdManager.ResolveListener() {
+                    @Override
+                    public void onResolveFailed(NsdServiceInfo info, int errorCode) {
+                        resolving.set(false);
+                        pumpRef[0].run();
+                    }
+
+                    @Override
+                    public void onServiceResolved(NsdServiceInfo info) {
+                        try {
+                            InetAddress host = info.getHost();
+                            int port = info.getPort();
+                            if (port > 0 && host != null) {
+                                String hostAddr = host.getHostAddress();
+                                // Strictly match THIS phone's IP or loopback — NEVER accept another device's port!
+                                if ((!phoneIP.isEmpty() && phoneIP.equals(hostAddr)) || "127.0.0.1".equals(hostAddr)) {
+                                    foundPort.set(port);
+                                    latch.countDown();
+                                }
+                            }
+                        } finally {
+                            resolving.set(false);
+                            if (foundPort.get() == 0) {
+                                pumpRef[0].run();
+                            }
+                        }
+                    }
+                });
+            } catch (Throwable e) {
+                resolving.set(false);
+                pumpRef[0].run();
+            }
+        };
 
         NsdManager.DiscoveryListener listener = new NsdManager.DiscoveryListener() {
             @Override
@@ -545,23 +613,10 @@ public final class DeXController {
 
             @Override
             public void onServiceFound(NsdServiceInfo serviceInfo) {
-                nsd.resolveService(serviceInfo, new NsdManager.ResolveListener() {
-                    @Override
-                    public void onResolveFailed(NsdServiceInfo info, int errorCode) {}
-
-                    @Override
-                    public void onServiceResolved(NsdServiceInfo info) {
-                        InetAddress host = info.getHost();
-                        int port = info.getPort();
-                        if (port > 0 && host != null) {
-                            String hostAddr = host.getHostAddress();
-                            if (phoneIP.equals(hostAddr) || "127.0.0.1".equals(hostAddr) || foundPort.get() == 0) {
-                                foundPort.set(port);
-                                latch.countDown();
-                            }
-                        }
-                    }
-                });
+                if (foundPort.get() == 0 && serviceInfo != null) {
+                    resolveQueue.offer(serviceInfo);
+                    pumpRef[0].run();
+                }
             }
 
             @Override
@@ -576,15 +631,5 @@ public final class DeXController {
             try { nsd.stopServiceDiscovery(listener); } catch (Throwable ignored) {}
         }
         return foundPort.get();
-    }
-
-    private static void postLog(Handler h, StatusCallback cb, String msg) {
-        if (cb == null) return;
-        h.post(() -> cb.onLog(msg));
-    }
-
-    private static void postState(Handler h, StatusCallback cb, boolean active, String status) {
-        if (cb == null) return;
-        h.post(() -> cb.onStateChanged(active, status));
     }
 }

@@ -240,12 +240,33 @@ Because `Fold8DeXDaemon` runs as `uid = 2000 (shell)` with supplementary group `
 
 ---
 
-## 8. TCP `:7240` Protocol, Action Audit Logging &amp; Zero-Fork Thermal Architecture
+## 8. Samport Auth v2 Security, TCP `:7240` Protocol, Action Audit Logging &amp; Zero-Fork Thermal Architecture
 
-`Fold8DeXDaemon` runs persistently in RAM under `uid = 2000` (`com.android.shell`), listening on **UDP `0.0.0.0:7239`** and **TCP `0.0.0.0:7240`**.
+`Fold8DeXDaemon` runs persistently in RAM under `uid = 2000` (`com.android.shell`), listening on **loopback-only UDP `127.0.0.1:7239`** and **authenticated TCP `0.0.0.0:7240`**.
 
-### 8.1 TCP `:7240` Binary &amp; Text Sub-Protocols
-Every TCP connection to `:7240` begins with a 4-byte ASCII magic header:
+### 8.1 Samport Auth v2 (Key Provisioning, Wire Authentication &amp; Encryption)
+All cross-device control, telemetry, notification, clipboard, and handoff traffic is authenticated (and sensitive UDP pushes encrypted) using a 256-bit shared pairing key (`pair_key`, 64 lowercase hex characters):
+
+- **USB-C One-Time Key Provisioning (Multi-PC Support)**: During the one-time USB-C setup, each desktop generates a 32-byte CSPRNG key stored locally with `0600` permissions (`~/Library/Application Support/Samport/pair_key` on macOS; `%LOCALAPPDATA%\Samport\pair_key` on Windows; `~/.config/samport/pair_key` on Linux). The key is merged (MRU deduplicated, up to 8 trusted computers) into `/data/local/tmp/samport_pair.key` (`chmod 600`) for `Fold8DeXDaemon`, and only when a new key is added or the APK is installed is it staged to app-private storage (`getExternalFilesDir(null)/.pair_key.tmp`), imported by `DeXController` into `MODE_PRIVATE` `SharedPreferences` (`android:allowBackup="false"`), and immediately wiped/deleted.
+- **TCP `:7240` `AUT2` Envelope (HMAC-SHA256 + Replay Protection)**:
+  - Binary sub-protocols (`INPT`, `FILE`, `SCRN`, `GIMG`, `PIMG`, `GICO`, `GLOG`, `SCRT`, `SICO`):
+    `AUT2 (4B) || tsSec (8B BE int64) || nonce (16B) || innerMagic (4B) || HMAC-SHA256(key, "SAMPORT-TCP-V2" || tsSec || nonce || innerMagic)`
+  - Text `CMD\n` sub-protocol:
+    `AUT2 (4B) || tsSec (8B BE int64) || nonce (16B) || "CMD\n" (4B) || cmdLen (4B BE uint32) || cmdUtf8 || HMAC-SHA256(key, "SAMPORT-TCP-V2" || tsSec || nonce || "CMD\n" || cmdLen || cmdUtf8)`
+  - Unauthenticated LAN connections are immediately rejected (`ERR:AUTH_REQUIRED` / `ERR:AUTH_FAILED`). Timestamps outside ±120s or duplicate nonces in the rolling replay cache are dropped.
+- **UDP `:7238` &amp; Loopback `127.0.0.1:7239` `SAUTH:` Envelope**:
+  - Format: `SAUTH:<tsSec>:<nonceHex16>:<hmacHex64>:<payload>`, where HMAC-SHA256 is computed over `"SAMPORT-UDP-V2:<tsSec>:<nonceHex16>:<payload>"`.
+  - UDP `:7239` is bound strictly to `127.0.0.1` and accepts only an explicit loopback allowlist (`RENDER_CURTAIN`, `PHONE_CURTAIN_STOPPED`, `PHONE_OVERLAY_DISCONNECT`, `PUSH_NOTIF:`, `PUSH_HANDOFF_URL:`, `STOP_WFD_DEX`, `MAC_DEX_DISCONNECTED`, `SET_REMOTE_CONFIG:`, `LOG_ACTION:`).
+  - `DeXBridgeService` (`:7238`) no longer acts as an arbitrary command relay to `:7239` and accepts only signed `SAUTH:` packets from the paired desktop (plus loopback-only internal curtain/overlay intents).
+- **UDP `:7237` `SENC:` Encrypted Unicast Push (AES-256-GCM)**:
+  - Format: `SENC:<base64(iv12 || ciphertext || tag16)>`, AES-256-GCM with AAD `"SAMPORT-UDP-ENC-V2"` and plaintext `"<tsSec>:<nonceHex8>:<payload>"`.
+  - Notifications, handoff URLs, and disconnect events are sent **exclusively via encrypted unicast** to the authenticated paired desktop IP (`sPairedDesktopIP:7237`) — never broadcast in plaintext to `255.255.255.255`.
+- **Command-Execution &amp; URL Hardening**:
+  - All daemon actions that accept parameters (`FILE` MediaScanner, `OPEN_URL`, `OPEN_APP`, `START_WFD_DEX`, `REJECT_SMS`, `PIMG`) invoke binaries directly via `ProcessBuilder` (`execve` argv arrays) with strict validation (`isValidIPv4`, `isValidHttpUrl`, package-name regex) and zero `/system/bin/sh -c` interpolation.
+  - Desktop &amp; Android handoff URLs strictly require `http://` or `https://` with valid host and reject whitespace, control characters, and non-HTTP schemes (`file://`, `smb://`, `javascript:`, etc.).
+
+### 8.2 TCP `:7240` Binary &amp; Text Sub-Protocols
+Every TCP connection to `:7240` is wrapped in the `AUT2` authentication header carrying an inner 4-byte ASCII magic:
 
 | Magic | Direction | Purpose |
 | :--- | :--- | :--- |
@@ -260,17 +281,18 @@ Every TCP connection to `:7240` begins with a 4-byte ASCII magic header:
 | `SICO` | APK -> Daemon | `SamportNotificationService` uploads rendered Android app launcher icon PNGs (`pkgLen` + `pkg` + `pngLen` + `pngBytes`) into the daemon's in-memory `sAppIconCache` (up to 80 packages). |
 | `GICO` | Phone -> Desktop | Desktop fetches the cached real Android app icon PNG by package name and attaches it as a `UNNotificationAttachment` to macOS native notifications (`UNUserNotificationCenter`). |
 
-### 8.2 Native Notification Sync Pipeline
+### 8.3 Native Notification Sync Pipeline
 1. `SamportNotificationService` (`NotificationListenerService`, auto-granted via `cmd notification allow_listener`) receives `onNotificationPosted`.
-2. It uploads the source app's rendered launcher icon PNG once via `SICO`, formats the payload (`appName:title:body::pkg`), and pushes it immediately over UDP `:7237` (and queues via `PUSH_NOTIF:`).
-3. On macOS, `SamportApp.swift` fetches the real app icon via `GICO`, attaches it as a `UNNotificationAttachment`, and delivers a single unified native **`UNUserNotificationCenter`** notification (clicking the notification sends `OPEN_APP:<base64Pkg>` to launch that app on the phone).
+2. It uploads the source app's rendered launcher icon PNG once via authenticated `AUT2` + `SICO` (caching the package only after receiving `OK:ICON`), and forwards the payload (`appName:title:body::pkg`) strictly to `127.0.0.1:7239` via signed `SAUTH:` `PUSH_NOTIF:` (zero LAN broadcast).
+3. `Fold8DeXDaemon` pushes the notification to the paired desktop IP over AES-256-GCM encrypted UDP `:7237` (`SENC:`) and retains a bounded 16-slot FIFO queue for `GET_CONTINUITY_STATE`.
+4. On macOS, `SamportApp.swift` decrypts `SENC:`, fetches the real app icon via `AUT2` + `GICO`, attaches it as a `UNNotificationAttachment`, and delivers a single unified native **`UNUserNotificationCenter`** notification (clicking the notification sends `OPEN_APP:<base64Pkg>` to launch that app on the phone).
 
-### 8.3 Unified Rotating Action Audit Logs
+### 8.4 Unified Rotating Action Audit Logs
 - **macOS (`SamportLogger`)**: Serialized `.utility` queue writing `[YYYY-MM-DD HH:mm:ss.SSS] [CATEGORY] message` to `~/Library/Logs/Samport/samport.log` (auto-rotates to `samport.log.1` at 5 MB).
 - **Windows / Linux (`samport_desktop.py`)**: Writes identical structured logs to `%LOCALAPPDATA%\Samport\logs\samport.log` (Windows) or `~/.samport/logs/samport.log` (Linux), rotating at 5 MB.
 - **Android (`Fold8DeXDaemon.logAction` + `LOG_ACTION:`)**: Appends both APK UI actions and daemon WFD/Keyguard/Curtain/EVIOCGRAB events to `/sdcard/Documents/Samport/samport_phone.log` and `/data/local/tmp/samport_actions.log` (rotates at 2 MB), pullable from Desktop via `GLOG`.
 
-### 8.4 Zero-Fork Thermal &amp; Battery Engineering (`0.0%` Idle CPU)
+### 8.5 Zero-Fork Thermal &amp; Battery Engineering (`0.0%` Idle CPU)
 Earlier prototypes polled Android state by spawning `dumpsys` child shells every few seconds, which could warm the phone during idle periods and fail under SELinux restrictions on sysfs battery nodes. `Fold8DeXDaemon` eliminates shell-fork overhead:
 - **Accurate Battery % &amp; Charging**: Primary read uses in-process Binder **`IBatteryPropertiesRegistrar.getProperty(BATTERY_PROPERTY_CAPACITY = 4, BATTERY_PROPERTY_STATUS = 6)`** (0 forks, <0.1 ms, immune to sysfs SELinux denials that previously caused stale `100%` readings), with `/sys/class/power_supply/battery/` and 15-second cached `dumpsys battery` fallbacks (`sBatteryPct` initialized to `-1` until verified).
 - **Keyguard, DND, Call Ringing &amp; Media Active State**: Read in-process via cached Binder reflection handles (`IWindowManager.isKeyguardLocked()`, `INotificationManager.getZenMode()`, `ITelecomService.isRinging()`, `IAudioService.isMusicActive()`).

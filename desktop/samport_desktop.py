@@ -18,9 +18,14 @@ from __future__ import annotations
 
 import array
 import base64
+import hashlib
+import hmac
+import ipaddress
 import locale
 import os
 import platform
+import queue
+import secrets
 import shutil
 import socket
 import struct
@@ -28,9 +33,12 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import webbrowser
 from pathlib import Path
 from typing import Callable, Optional
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from PySide6.QtCore import (
     QBuffer,
@@ -79,6 +87,193 @@ except ImportError:
     av = None
 
 _LOG_LOCK = threading.Lock()
+
+
+def get_config_dir() -> Path:
+    if sys.platform.startswith("win"):
+        base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Samport"
+    else:
+        base = Path.home() / ".samport"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+class SamportCrypto:
+    """Samport Auth v2 (HMAC-SHA256 + AES-256-GCM + replay protection), wire-compatible with Android & macOS."""
+
+    TCP_DOMAIN = b"SAMPORT-TCP-V2"
+    UDP_AUTH_DOMAIN = "SAMPORT-UDP-V2"
+    UDP_ENC_AAD = b"SAMPORT-UDP-ENC-V2"
+    MAX_CLOCK_SKEW_SEC = 120
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cached_key: Optional[bytes] = None
+        self._seen_nonces: dict[str, float] = {}
+
+    @property
+    def key_path(self) -> Path:
+        return get_config_dir() / "pair_key"
+
+    @staticmethod
+    def parse_hex_key(hex_str: str) -> Optional[bytes]:
+        clean = (hex_str or "").strip().lower()
+        if len(clean) != 64:
+            return None
+        try:
+            return bytes.fromhex(clean)
+        except ValueError:
+            return None
+
+    def load_or_create_key(self) -> bytes:
+        with self._lock:
+            if self._cached_key is not None and len(self._cached_key) == 32:
+                return self._cached_key
+            p = self.key_path
+            if p.is_file():
+                try:
+                    parsed = self.parse_hex_key(p.read_text(encoding="utf-8"))
+                    if parsed is not None:
+                        self._cached_key = parsed
+                        return parsed
+                except Exception:
+                    pass
+            fresh = secrets.token_bytes(32)
+            self._save_key_locked(fresh)
+            return fresh
+
+    def _save_key_locked(self, key: bytes) -> None:
+        self._cached_key = key
+        p = self.key_path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(key.hex() + "\n", encoding="utf-8")
+        try:
+            os.chmod(p, 0o600)
+        except Exception:
+            pass
+
+    def key_hex(self) -> str:
+        return self.load_or_create_key().hex()
+
+    def _check_ts_and_nonce(self, scope: str, ts_sec: int, nonce_id: str) -> bool:
+        if len(nonce_id) < 8:
+            return False
+        now_sec = int(time.time())
+        if abs(now_sec - ts_sec) > self.MAX_CLOCK_SKEW_SEC:
+            return False
+        now_mono = time.monotonic()
+        cache_key = f"{scope}:{nonce_id}"
+        with self._lock:
+            if len(self._seen_nonces) > 1024:
+                self._seen_nonces = {k: v for k, v in self._seen_nonces.items() if (now_mono - v) <= 180.0}
+            if cache_key in self._seen_nonces:
+                return False
+            self._seen_nonces[cache_key] = now_mono
+            return True
+
+    def build_tcp_auth_preamble(self, inner_magic: bytes, cmd_bytes: Optional[bytes] = None) -> bytes:
+        assert len(inner_magic) == 4
+        key = self.load_or_create_key()
+        ts_sec = int(time.time())
+        nonce = secrets.token_bytes(16)
+        ts_be = struct.pack(">q", ts_sec)
+        mac_input = bytearray(self.TCP_DOMAIN)
+        mac_input.extend(ts_be)
+        mac_input.extend(nonce)
+        mac_input.extend(inner_magic)
+        cmd_len_be = b""
+        if cmd_bytes is not None:
+            cmd_len_be = struct.pack(">I", len(cmd_bytes))
+            mac_input.extend(cmd_len_be)
+            mac_input.extend(cmd_bytes)
+        tag = hmac.new(key, bytes(mac_input), hashlib.sha256).digest()
+        out = bytearray(b"AUT2")
+        out.extend(ts_be)
+        out.extend(nonce)
+        out.extend(inner_magic)
+        if cmd_bytes is not None:
+            out.extend(cmd_len_be)
+            out.extend(cmd_bytes)
+        out.extend(tag)
+        return bytes(out)
+
+    def sign_udp_text(self, payload: str) -> str:
+        key = self.load_or_create_key()
+        ts_sec = int(time.time())
+        nonce_hex = secrets.token_hex(8)
+        canonical = f"{self.UDP_AUTH_DOMAIN}:{ts_sec}:{nonce_hex}:{payload}".encode("utf-8")
+        mac_hex = hmac.new(key, canonical, hashlib.sha256).hexdigest()
+        return f"SAUTH:{ts_sec}:{nonce_hex}:{mac_hex}:{payload}"
+
+    def verify_udp_text(self, raw: str, scope: str) -> Optional[str]:
+        if not raw or not raw.startswith("SAUTH:"):
+            return None
+        parts = raw.split(":", 4)
+        if len(parts) < 5:
+            return None
+        try:
+            ts_sec = int(parts[1])
+        except ValueError:
+            return None
+        nonce_hex, mac_hex, payload = parts[2], parts[3], parts[4]
+        provided = self.parse_hex_key(mac_hex)
+        if provided is None:
+            return None
+        key = self.load_or_create_key()
+        canonical = f"{self.UDP_AUTH_DOMAIN}:{ts_sec}:{nonce_hex}:{payload}".encode("utf-8")
+        expected = hmac.new(key, canonical, hashlib.sha256).digest()
+        if not hmac.compare_digest(expected, provided):
+            return None
+        if not self._check_ts_and_nonce(scope, ts_sec, nonce_hex):
+            return None
+        return payload
+
+    def decrypt_udp_message(self, raw: str, scope: str) -> Optional[str]:
+        if not raw or not raw.startswith("SENC:"):
+            return None
+        try:
+            blob = base64.b64decode(raw[5:].strip())
+            if len(blob) < 12 + 16 + 1:
+                return None
+            iv, ct = blob[:12], blob[12:]
+            plain = AESGCM(self.load_or_create_key()).decrypt(iv, ct, self.UDP_ENC_AAD).decode("utf-8")
+            c1 = plain.find(":")
+            if c1 <= 0:
+                return None
+            c2 = plain.find(":", c1 + 1)
+            if c2 <= c1 + 1:
+                return None
+            ts_sec = int(plain[:c1])
+            inner_nonce = plain[c1 + 1:c2]
+            if not self._check_ts_and_nonce(scope, ts_sec, f"{iv.hex()}_{inner_nonce}"):
+                return None
+            return plain[c2 + 1:]
+        except Exception:
+            return None
+
+    @staticmethod
+    def is_valid_ipv4(ip: str) -> bool:
+        try:
+            ipaddress.IPv4Address((ip or "").strip())
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def is_valid_http_url(raw: str) -> bool:
+        s = (raw or "").strip()
+        if len(s) < 10 or len(s) > 4096:
+            return False
+        if any(ord(ch) <= 0x1F or ord(ch) == 0x7F or ch.isspace() for ch in s):
+            return False
+        try:
+            u = urllib.parse.urlparse(s)
+            return u.scheme.lower() in ("http", "https") and bool(u.netloc)
+        except Exception:
+            return False
+
+
+CRYPTO = SamportCrypto()
 
 
 def get_log_file_path() -> Path:
@@ -182,6 +377,13 @@ def find_adb_binary() -> str:
         return "adb"
 
 
+def _subprocess_kwargs() -> dict:
+    kw: dict = {}
+    if sys.platform.startswith("win"):
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return kw
+
+
 def detect_physical_usb_serial() -> Optional[str]:
     try:
         out = subprocess.check_output(
@@ -189,27 +391,43 @@ def detect_physical_usb_serial() -> Optional[str]:
             stderr=subprocess.STDOUT,
             timeout=2.0,
             text=True,
+            **_subprocess_kwargs(),
         )
         for line in out.splitlines()[1:]:
             parts = line.strip().split()
-            if len(parts) >= 2 and parts[1] == "device" and ":" not in parts[0]:
+            if (
+                len(parts) >= 2
+                and parts[1] == "device"
+                and ":" not in parts[0]
+                and "._adb" not in parts[0]
+                and "._tcp" not in parts[0]
+                and not parts[0].startswith("emulator-")
+            ):
                 return parts[0]
     except Exception:
         pass
     return None
 
 
-def run_adb(args: list[str], serial: Optional[str] = None, timeout: float = 8.0) -> str:
+def run_adb_ex(args: list[str], serial: Optional[str] = None, timeout: float = 8.0) -> tuple[int, str]:
     cmd = [find_adb_binary()]
     if serial:
         cmd.extend(["-s", serial])
     cmd.extend(args)
     try:
-        return subprocess.check_output(
-            cmd, stderr=subprocess.STDOUT, timeout=timeout, text=True
+        out = subprocess.check_output(
+            cmd, stderr=subprocess.STDOUT, timeout=timeout, text=True, **_subprocess_kwargs()
         )
+        return 0, out
+    except subprocess.CalledProcessError as e:
+        return e.returncode, str(e.output or e)
     except Exception as e:
-        return str(e)
+        return -1, str(e)
+
+
+def run_adb(args: list[str], serial: Optional[str] = None, timeout: float = 8.0) -> str:
+    _, out = run_adb_ex(args, serial=serial, timeout=timeout)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -217,18 +435,56 @@ def run_adb(args: list[str], serial: Optional[str] = None, timeout: float = 8.0)
 # ---------------------------------------------------------------------------
 
 class UIBCClient:
+    """Non-blocking background-queued UIBC client so mouse/keyboard events never block the Qt GUI thread."""
+
     def __init__(self) -> None:
         self._sock: Optional[socket.socket] = None
         self._lock = threading.Lock()
+        self._send_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=256)
+        self._worker_started = False
         self.stream_width = 1920
         self.stream_height = 1080
 
+    def _ensure_worker(self) -> None:
+        with self._lock:
+            if self._worker_started:
+                return
+            self._worker_started = True
+        threading.Thread(target=self._send_loop, name="SamportUIBCSend", daemon=True).start()
+
+    def _send_loop(self) -> None:
+        while True:
+            pkt = self._send_q.get()
+            if pkt is None:
+                continue
+            with self._lock:
+                s = self._sock
+            if s is None:
+                continue
+            try:
+                s.sendall(pkt)
+            except Exception:
+                with self._lock:
+                    if self._sock is s:
+                        self._sock = None
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
     def connect(self, host: str, port: int) -> bool:
         self.close()
+        self._ensure_worker()
         try:
             s = socket.create_connection((host, port), timeout=5.0)
+            s.settimeout(3.0)
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            self._sock = s
+            try:
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)
+            except Exception:
+                pass
+            with self._lock:
+                self._sock = s
             threading.Timer(0.15, self.send_hid_keyboard_init).start()
             return True
         except Exception:
@@ -243,28 +499,30 @@ class UIBCClient:
                 s.close()
             except Exception:
                 pass
+        while True:
+            try:
+                self._send_q.get_nowait()
+            except queue.Empty:
+                break
 
     def _send(self, pkt: bytes) -> None:
-        with self._lock:
-            s = self._sock
-            if s is None:
-                return
+        self._ensure_worker()
+        try:
+            self._send_q.put_nowait(pkt)
+        except queue.Full:
             try:
-                s.sendall(pkt)
-            except Exception:
+                self._send_q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._send_q.put_nowait(pkt)
+            except queue.Full:
                 pass
 
     def send_hid_keyboard_init(self) -> None:
-        """
-        Registers virtual kernel /dev/uhid USB keyboard ("DeX keyboard") inside libsecuibc.so
-        so Samsung HoneyBoard never pops up on Display 0 when typing from PC.
-        """
         pkt = bytes([
             0x00, 0x01, 0x00, 18,
-            0x01,  # USB
-            0x00,  # Keyboard
-            0x00,  # InputReport
-            0x00, 0x08,
+            0x01, 0x00, 0x00, 0x00, 0x08,
             0, 0, 0, 0, 0, 0, 0, 0,
             0x00,
         ])
@@ -292,7 +550,6 @@ class UIBCClient:
         y0 = max(0, min(max_h, int(p0[1])))
         x1 = max(0, min(max_w, int(p1[0])))
         y1 = max(0, min(max_h, int(p1[1])))
-        # 2 pointers: payload length = 1 + 2 * 5 = 11 bytes -> total = 4 + 3 + 11 = 18 bytes
         pkt = struct.pack(
             ">BBHBHBBHHBHH",
             0x00, 0x00, 18,
@@ -302,77 +559,6 @@ class UIBCClient:
             1, x1, y1,
         )
         self._send(pkt)
-
-
-class DaemonInputClient:
-    """Persistent TCP_NODELAY binary mouse hover & wheel scroll client (TCP :7240 "INPT")."""
-
-    def __init__(self) -> None:
-        self._sock: Optional[socket.socket] = None
-        self._lock = threading.Lock()
-        self._host = ""
-        self._port = 7240
-        self._closed = True
-        self._last_retry = 0.0
-
-    def connect(self, host: str, port: int = 7240) -> None:
-        with self._lock:
-            self._host = host
-            self._port = port
-            self._closed = False
-            self._ensure_connected_locked()
-
-    def close(self) -> None:
-        with self._lock:
-            self._closed = True
-            if self._sock is not None:
-                try:
-                    self._sock.close()
-                except Exception:
-                    pass
-                self._sock = None
-
-    def _ensure_connected_locked(self) -> bool:
-        if self._sock is not None:
-            return True
-        if self._closed or not self._host:
-            return False
-        now = time.monotonic()
-        if now - self._last_retry < 1.0:
-            return False
-        self._last_retry = now
-        try:
-            s = socket.create_connection((self._host, self._port), timeout=2.0)
-            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            try:
-                s.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)  # DSCP EF (Wi-Fi WMM interactive priority)
-            except Exception:
-                pass
-            s.sendall(b"INPT")
-            self._sock = s
-            return True
-        except Exception:
-            return False
-
-    def _send_packet(self, ptype: int, nx: float, ny: float, vx: float = 0.0, vy: float = 0.0) -> None:
-        pkt = struct.pack(">Bffff", ptype & 0xFF, float(nx), float(ny), float(vx), float(vy))
-        with self._lock:
-            if not self._ensure_connected_locked() or self._sock is None:
-                return
-            try:
-                self._sock.sendall(pkt)
-            except Exception:
-                try:
-                    self._sock.close()
-                except Exception:
-                    pass
-                self._sock = None
-
-    def send_hover(self, nx: float, ny: float) -> None:
-        self._send_packet(1, nx, ny, 0.0, 0.0)
-
-    def send_scroll(self, nx: float, ny: float, hscroll: float, vscroll: float) -> None:
-        self._send_packet(2, nx, ny, hscroll, vscroll)
 
     def send_key(self, action: int, key1: int, key2: int = 0) -> None:
         pkt = struct.pack(
@@ -384,6 +570,146 @@ class DaemonInputClient:
             key2 & 0xFFFF,
         )
         self._send(pkt)
+
+
+class DaemonInputClient:
+    """Non-blocking persistent TCP_NODELAY authenticated mouse hover/scroll/keep-awake client (TCP :7240 "INPT")."""
+
+    def __init__(self) -> None:
+        self._sock: Optional[socket.socket] = None
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._host = ""
+        self._port = 7240
+        self._closed = True
+        self._last_retry = 0.0
+        self._pending_hover: Optional[bytes] = None
+        self._pending_packets: list[bytes] = []
+        self._worker_started = False
+        self._last_activity_poke = 0.0
+
+    def _ensure_worker(self) -> None:
+        if self._worker_started:
+            return
+        self._worker_started = True
+        threading.Thread(target=self._io_loop, name="SamportDaemonInput", daemon=True).start()
+
+    def connect(self, host: str, port: int = 7240) -> None:
+        with self._cond:
+            self._host = host
+            self._port = port
+            self._closed = False
+            self._ensure_worker()
+            self._cond.notify_all()
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._pending_hover = None
+            self._pending_packets.clear()
+            s = self._sock
+            self._sock = None
+            self._cond.notify_all()
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    def _connect_blocking(self, host: str, port: int) -> Optional[socket.socket]:
+        try:
+            s = socket.create_connection((host, port), timeout=2.0)
+            s.settimeout(2.0)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)
+            except Exception:
+                pass
+            preamble = CRYPTO.build_tcp_auth_preamble(b"INPT")
+            s.sendall(preamble)
+            return s
+        except Exception:
+            return None
+
+    def _io_loop(self) -> None:
+        while True:
+            pkt: Optional[bytes] = None
+            host = ""
+            port = 7240
+            need_connect = False
+            with self._cond:
+                while self._closed or (self._pending_hover is None and not self._pending_packets and self._sock is not None):
+                    self._cond.wait(timeout=0.5)
+                if self._closed:
+                    continue
+                host, port = self._host, self._port
+                if self._sock is None and host:
+                    now = time.monotonic()
+                    if now - self._last_retry >= 1.5:
+                        self._last_retry = now
+                        need_connect = True
+                    else:
+                        # Drop stale pending hover while waiting to retry
+                        self._pending_hover = None
+                        self._pending_packets.clear()
+                        self._cond.wait(timeout=0.2)
+                        continue
+                elif self._pending_packets:
+                    pkt = self._pending_packets.pop(0)
+                elif self._pending_hover is not None:
+                    pkt = self._pending_hover
+                    self._pending_hover = None
+                sock = self._sock
+
+            if need_connect:
+                new_sock = self._connect_blocking(host, port)
+                with self._cond:
+                    if self._closed:
+                        if new_sock is not None:
+                            try:
+                                new_sock.close()
+                            except Exception:
+                                pass
+                    else:
+                        self._sock = new_sock
+                continue
+
+            if pkt is not None and sock is not None:
+                try:
+                    sock.sendall(pkt)
+                except Exception:
+                    with self._cond:
+                        if self._sock is sock:
+                            self._sock = None
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+
+    def _enqueue(self, ptype: int, nx: float, ny: float, vx: float = 0.0, vy: float = 0.0, coalesce_hover: bool = False) -> None:
+        pkt = struct.pack(">Bffff", ptype & 0xFF, float(nx), float(ny), float(vx), float(vy))
+        with self._cond:
+            if self._closed:
+                return
+            if coalesce_hover:
+                self._pending_hover = pkt
+            else:
+                if len(self._pending_packets) < 64:
+                    self._pending_packets.append(pkt)
+            self._cond.notify()
+
+    def send_hover(self, nx: float, ny: float) -> None:
+        self._enqueue(1, nx, ny, 0.0, 0.0, coalesce_hover=True)
+
+    def send_scroll(self, nx: float, ny: float, hscroll: float, vscroll: float) -> None:
+        self._enqueue(2, nx, ny, hscroll, vscroll, coalesce_hover=False)
+
+    def send_user_activity_poke_throttled(self) -> None:
+        now = time.monotonic()
+        if now - self._last_activity_poke < 7.0:
+            return
+        self._last_activity_poke = now
+        self._enqueue(4, 0.0, 0.0, 0.0, 0.0, coalesce_hover=False)
 
 
 # ---------------------------------------------------------------------------
@@ -601,11 +927,11 @@ class WFDSinkSession:
 
             if self.use_wifi_lan:
                 if not self.already_triggered_on_phone and self.serial:
-                    run_adb(["forward", "--remove-all"], self.serial)
-                    run_adb(["reverse", "--remove-all"], self.serial)
+                    run_adb(["forward", "--remove", "tcp:7236"], self.serial)
+                    run_adb(["reverse", "--remove", "tcp:19000"], self.serial)
             else:
-                run_adb(["forward", "--remove-all"], self.serial)
-                run_adb(["reverse", "--remove-all"], self.serial)
+                run_adb(["forward", "--remove", "tcp:7236"], self.serial)
+                run_adb(["reverse", "--remove", "tcp:19000"], self.serial)
                 run_adb(["forward", "tcp:7236", "tcp:7236"], self.serial)
                 run_adb(["forward", "tcp:7240", "tcp:7240"], self.serial)
                 run_adb(["reverse", "tcp:19000", "tcp:19000"], self.serial)
@@ -624,7 +950,8 @@ class WFDSinkSession:
                 transport_tok = "WIFI" if self.use_wifi_lan else "USB"
                 res_w = getattr(self, "target_width", 1920)
                 res_h = getattr(self, "target_height", 1080)
-                res_suffix = f":{res_w}x{res_h}:{transport_tok}" if self.wfd_mode == 2 else f":{transport_tok}"
+                fold_suffix = (":INNER" if self.fold_inner_screen else ":OUTER") if self.wfd_mode == 0 else ""
+                res_suffix = f":{res_w}x{res_h}:{transport_tok}" if self.wfd_mode == 2 else f"{fold_suffix}:{transport_tok}"
                 auth_tok = getattr(self, "auth_token", "")
                 auth_suffix = f":AUTH={auth_tok}" if auth_tok else ""
                 cmd_str = f"START_WFD_DEX:{listen_ip}:{self.wfd_mode}{res_suffix}{auth_suffix}"
@@ -632,27 +959,21 @@ class WFDSinkSession:
                 resp = self.send_daemon_cmd(cmd_str)
                 if resp and resp.startswith("OK:STARTED:"):
                     samport_log("WFD", f"Daemon started WFD: {resp}")
-                    time.sleep(0.65)
+                    time.sleep(0.55)
                 else:
                     samport_log("WFD", f"Daemon rejected/failed START_WFD_DEX: {resp}")
                     return
 
-            rtsp = socket.create_connection((connect_host, 7236), timeout=8.0)
-            self._rtsp_sock = rtsp
-            if self.notify_phone_ip and self.notify_phone_ip != "127.0.0.1":
-                self.send_phone_udp(self.notify_phone_ip, f"MAC_DEX_CONNECTED:{self.wfd_mode}")
-
+            rtsp: Optional[socket.socket] = None
             rtsp_buf = b""
-            my_cseq = 1
-            session_id: Optional[str] = None
-            uibc_port: Optional[int] = None
+            initial_rtsp_msg: Optional[tuple[str, int, str]] = None
 
-            def recv_rtsp_msg() -> Optional[tuple[str, int, str]]:
+            def recv_rtsp_msg_from(sock: socket.socket) -> Optional[tuple[str, int, str]]:
                 nonlocal rtsp_buf
                 while b"\r\n\r\n" not in rtsp_buf:
                     if not self.is_running:
                         return None
-                    chunk = rtsp.recv(4096)
+                    chunk = sock.recv(4096)
                     if not chunk:
                         return None
                     rtsp_buf += chunk
@@ -669,13 +990,57 @@ class WFDSinkSession:
                 while len(rtsp_buf) < content_len:
                     if not self.is_running:
                         return None
-                    chunk = rtsp.recv(4096)
+                    chunk = sock.recv(4096)
                     if not chunk:
                         return None
                     rtsp_buf += chunk
                 body = rtsp_buf[:content_len].decode("utf-8", errors="replace")
                 rtsp_buf = rtsp_buf[content_len:]
                 return headers, cseq, body
+
+            for attempt in range(8):
+                if not self.is_running:
+                    return
+                cand: Optional[socket.socket] = None
+                try:
+                    cand = socket.create_connection((connect_host, 7236), timeout=4.0)
+                    cand.settimeout(5.0)
+                    rtsp_buf = b""
+                    m1 = recv_rtsp_msg_from(cand)
+                    if m1 is not None:
+                        rtsp = cand
+                        initial_rtsp_msg = m1
+                        break
+                except OSError as exc:
+                    if attempt == 7:
+                        samport_log("WFD_ERR", f"RTSP connect failed after retries ({connect_host}:7236): {exc}")
+                if cand is not None:
+                    try:
+                        cand.close()
+                    except Exception:
+                        pass
+                if attempt < 7:
+                    time.sleep(0.35)
+            if rtsp is None or initial_rtsp_msg is None:
+                samport_log("WFD_ERR", f"RTSP M1 handshake failed ({connect_host}:7236)")
+                return
+            rtsp.settimeout(8.0)
+            self._rtsp_sock = rtsp
+            if self.notify_phone_ip and self.notify_phone_ip != "127.0.0.1":
+                self.send_phone_udp(self.notify_phone_ip, f"MAC_DEX_CONNECTED:{self.wfd_mode}")
+
+            my_cseq = 1
+            session_id: Optional[str] = None
+            uibc_port: Optional[int] = None
+            pending_first_msg: Optional[tuple[str, int, str]] = initial_rtsp_msg
+
+            def recv_rtsp_msg() -> Optional[tuple[str, int, str]]:
+                nonlocal pending_first_msg
+                if pending_first_msg is not None:
+                    m = pending_first_msg
+                    pending_first_msg = None
+                    return m
+                return recv_rtsp_msg_from(rtsp)
 
             while self.is_running:
                 msg = recv_rtsp_msg()
@@ -745,30 +1110,57 @@ class WFDSinkSession:
                     elif session_id is not None and cseq >= 3:
                         break
 
-            # Start RTSP Keep-Alive thread
+            # Start RTSP Keep-Alive thread (tolerates idle TimeoutError and split TCP bodies)
             def keep_alive_loop(init_buf: bytes) -> None:
                 ka_buf = init_buf
-                while self.is_running and self._rtsp_sock is not None:
+
+                def drain_ka(sock_obj: socket.socket) -> None:
+                    nonlocal ka_buf
+                    while b"\r\n\r\n" in ka_buf:
+                        idx = ka_buf.find(b"\r\n\r\n")
+                        hdr_str = ka_buf[:idx].decode("utf-8", errors="replace")
+                        ka_cseq = 1
+                        ka_len = 0
+                        for line in hdr_str.split("\r\n"):
+                            low = line.lower()
+                            if low.startswith("cseq:"):
+                                try:
+                                    ka_cseq = int(line.split(":", 1)[1].strip())
+                                except Exception:
+                                    ka_cseq = 1
+                            elif low.startswith("content-length:"):
+                                try:
+                                    ka_len = int(line.split(":", 1)[1].strip())
+                                except Exception:
+                                    ka_len = 0
+                        total_needed = idx + 4 + max(0, ka_len)
+                        if len(ka_buf) < total_needed:
+                            break
+                        ka_buf = ka_buf[total_needed:]
+                        if hdr_str.startswith(("GET_PARAMETER", "SET_PARAMETER", "OPTIONS")):
+                            sock_obj.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {ka_cseq}\r\n\r\n".encode())
+
+                sock_obj = self._rtsp_sock
+                if sock_obj is None:
+                    return
+                try:
+                    sock_obj.settimeout(2.0)
+                except Exception:
+                    pass
+                while self.is_running and self._rtsp_sock is sock_obj:
                     try:
-                        chunk = self._rtsp_sock.recv(2048)
+                        if ka_buf:
+                            drain_ka(sock_obj)
+                        chunk = sock_obj.recv(2048)
                         if not chunk:
+                            self.is_running = False
                             break
                         ka_buf += chunk
-                        while b"\r\n\r\n" in ka_buf:
-                            hdr_part, ka_buf = ka_buf.split(b"\r\n\r\n", 1)
-                            hdr_str = hdr_part.decode("utf-8", errors="replace")
-                            ka_cseq = 1
-                            ka_len = 0
-                            for line in hdr_str.split("\r\n"):
-                                low = line.lower()
-                                if low.startswith("cseq:"):
-                                    ka_cseq = int(line.split(":", 1)[1].strip())
-                                elif low.startswith("content-length:"):
-                                    ka_len = int(line.split(":", 1)[1].strip())
-                            if ka_len > 0 and len(ka_buf) >= ka_len:
-                                ka_buf = ka_buf[ka_len:]
-                            if hdr_str.startswith(("GET_PARAMETER", "SET_PARAMETER", "OPTIONS")):
-                                self._rtsp_sock.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {ka_cseq}\r\n\r\n".encode())
+                        drain_ka(sock_obj)
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
                     except Exception:
                         break
 
@@ -794,8 +1186,8 @@ class WFDSinkSession:
                     if self.wfd_mode == 2:
                         self.uibc.send_touch(0, 960, 540)
                         threading.Timer(0.045, lambda: self.uibc.send_touch(1, 960, 540)).start()
-        except Exception:
-            pass
+        except Exception as exc:
+            samport_log("WFD_ERR", f"WFDSinkSession loop error: {exc}")
         finally:
             self.stop()
             if not self.suppress_disconnect_cleanup:
@@ -803,8 +1195,8 @@ class WFDSinkSession:
                     self.send_phone_udp(self.notify_phone_ip, "MAC_DEX_DISCONNECTED")
                 self.send_daemon_cmd("STOP_WFD_DEX")
                 if not self.use_wifi_lan and self.serial:
-                    run_adb(["forward", "--remove-all"], self.serial)
-                    run_adb(["reverse", "--remove-all"], self.serial)
+                    run_adb(["forward", "--remove", "tcp:7236"], self.serial)
+                    run_adb(["reverse", "--remove", "tcp:19000"], self.serial)
             self.on_session_ended()
 
 
@@ -880,7 +1272,7 @@ class DeXInteractiveWidget(QWidget):
         wfd_aspect = sw / sh
         phone_aspect = max(0.2, self.phone_display_w / max(1.0, self.phone_display_h))
 
-        if self.is_phone_mirror and phone_aspect < wfd_aspect:
+        if self.is_phone_mirror and abs(phone_aspect - wfd_aspect) > 0.02:
             view_aspect = bw / bh
             if view_aspect > phone_aspect:
                 pw = bh * phone_aspect
@@ -892,10 +1284,16 @@ class DeXInteractiveWidget(QWidget):
                 ph = bw / phone_aspect
                 px = 0.0
                 py = (bh - ph) / 2.0
-            layer_h = ph
-            layer_w = layer_h * wfd_aspect
-            layer_x = (px + pw / 2.0) - (layer_w / 2.0)
-            layer_y = py
+            if phone_aspect < wfd_aspect:
+                layer_h = ph
+                layer_w = layer_h * wfd_aspect
+                layer_x = (px + pw / 2.0) - (layer_w / 2.0)
+                layer_y = py
+            else:
+                layer_w = pw
+                layer_h = layer_w / wfd_aspect
+                layer_x = px
+                layer_y = (py + ph / 2.0) - (layer_h / 2.0)
             return QRect(int(round(layer_x)), int(round(layer_y)), int(round(layer_w)), int(round(layer_h)))
         else:
             cur_aspect = bw / bh
@@ -954,9 +1352,16 @@ class DeXInteractiveWidget(QWidget):
         self._scroll_vel_x = 0.0
         self._scroll_vel_y = 0.0
 
+    def focusOutEvent(self, event) -> None:  # type: ignore[override]
+        self._displayed_preedit = ""
+        super().focusOutEvent(event)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         self._finish_scroll_drag()
+        self._displayed_preedit = ""
         self.setFocus()
+        if self.is_phone_mirror and self.daemon_input is not None:
+            self.daemon_input.send_user_activity_poke_throttled()
         x, y = self._dex_coords(event.position().toPoint())
         if event.button() == Qt.MouseButton.LeftButton:
             self.uibc.send_touch(0, x, y)
@@ -975,7 +1380,7 @@ class DeXInteractiveWidget(QWidget):
         sh = max(1.0, self.stream_h)
         wfd_aspect = sw / sh
         phone_aspect = max(0.2, self.phone_display_w / max(1.0, self.phone_display_h))
-        if self.is_phone_mirror and phone_aspect < wfd_aspect:
+        if self.is_phone_mirror and abs(phone_aspect - wfd_aspect) > 0.02:
             view_aspect = bw / bh
             if view_aspect > phone_aspect:
                 cw = bh * phone_aspect
@@ -997,7 +1402,7 @@ class DeXInteractiveWidget(QWidget):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         if not (event.buttons() & Qt.MouseButton.LeftButton):
-            if self.daemon_input is not None:
+            if not self.is_phone_mirror and self.daemon_input is not None:
                 now = time.monotonic()
                 if now - self._last_hover_time >= 0.016:
                     nx, ny = self._norm_display_coords(event.position().toPoint())
@@ -1092,8 +1497,13 @@ class DeXInteractiveWidget(QWidget):
         self._scroll_timer.start(140)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
+        if self.is_phone_mirror and self.daemon_input is not None:
+            self.daemon_input.send_user_activity_poke_throttled()
         mods = event.modifiers()
-        if mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
+        # Exclude Windows AltGr (ControlModifier + AltModifier) from being treated as a Ctrl shortcut
+        is_altgr = bool(mods & Qt.KeyboardModifier.ControlModifier) and bool(mods & Qt.KeyboardModifier.AltModifier)
+        if not is_altgr and (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)):
+            self._displayed_preedit = ""
             key = event.key()
             if mods & Qt.KeyboardModifier.ShiftModifier:
                 if key == Qt.Key.Key_S:
@@ -1130,34 +1540,63 @@ class DeXInteractiveWidget(QWidget):
                 else:
                     win.showFullScreen()
                 return
+            return
 
         key = event.key()
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._displayed_preedit = ""
             self.uibc.send_key(3, 13)
             self.uibc.send_key(4, 13)
             return
         elif key == Qt.Key.Key_Backspace:
+            self._displayed_preedit = ""
             self.uibc.send_key(3, 8)
             self.uibc.send_key(4, 8)
             return
+        elif key == Qt.Key.Key_Delete:
+            self._displayed_preedit = ""
+            self.on_special_key(112)
+            return
+        elif key == Qt.Key.Key_Home:
+            self._displayed_preedit = ""
+            self.on_special_key(122)
+            return
+        elif key == Qt.Key.Key_End:
+            self._displayed_preedit = ""
+            self.on_special_key(123)
+            return
+        elif key == Qt.Key.Key_PageUp:
+            self._displayed_preedit = ""
+            self.on_special_key(92)
+            return
+        elif key == Qt.Key.Key_PageDown:
+            self._displayed_preedit = ""
+            self.on_special_key(93)
+            return
         elif key == Qt.Key.Key_Tab:
+            self._displayed_preedit = ""
             self.uibc.send_key(3, 9)
             self.uibc.send_key(4, 9)
             return
         elif key == Qt.Key.Key_Escape:
+            self._displayed_preedit = ""
             self.uibc.send_key(3, 27)
             self.uibc.send_key(4, 27)
             return
         elif key == Qt.Key.Key_Left:
+            self._displayed_preedit = ""
             self.on_special_key(21)
             return
         elif key == Qt.Key.Key_Right:
+            self._displayed_preedit = ""
             self.on_special_key(22)
             return
         elif key == Qt.Key.Key_Down:
+            self._displayed_preedit = ""
             self.on_special_key(20)
             return
         elif key == Qt.Key.Key_Up:
+            self._displayed_preedit = ""
             self.on_special_key(19)
             return
         elif key == Qt.Key.Key_F11:
@@ -1170,17 +1609,20 @@ class DeXInteractiveWidget(QWidget):
 
         txt = event.text()
         if txt:
-            if len(txt) == 1 and 32 <= ord(txt) <= 126:
-                code = ord(txt)
+            printable = "".join(ch for ch in txt if ord(ch) >= 32 and ord(ch) != 127)
+            if not printable:
+                return
+            if len(printable) == 1 and 32 <= ord(printable) <= 126:
+                code = ord(printable)
                 self.uibc.send_key(3, code)
                 self.uibc.send_key(4, code)
             else:
-                self.on_commit_text(0, txt)
+                self.on_commit_text(0, printable)
 
     def inputMethodEvent(self, event: QInputMethodEvent) -> None:  # type: ignore[override]
         commit_str = event.commitString()
         preedit_str = event.preeditString()
-        target = commit_str if commit_str else preedit_str
+        target = commit_str + preedit_str
         old_chars = list(self._displayed_preedit)
         new_chars = list(target)
         common = 0
@@ -1188,7 +1630,7 @@ class DeXInteractiveWidget(QWidget):
             common += 1
         del_count = len(old_chars) - common
         append_str = "".join(new_chars[common:])
-        self._displayed_preedit = "" if commit_str else preedit_str
+        self._displayed_preedit = preedit_str
         if del_count > 0 or append_str:
             self.on_commit_text(del_count, append_str)
         event.accept()
@@ -1280,34 +1722,76 @@ class SamportMainWindow(QMainWindow):
         self.has_ever_connected_phone = False
         self.last_phone_seen_ts = 0.0
         self.did_trigger_proximity_lock = False
-        self._recent_notif_keys: list[str] = []
+        self._recent_notif_keys: dict[str, float] = {}
         self._last_handoff_url = ""
         self._last_handoff_ts = 0.0
+        self._last_stop_udp_ts = 0.0
+        self._periodic_lock = threading.Lock()
+        self._periodic_in_flight = False
+        self._call_dialog: Optional[QMessageBox] = None
+        self._commit_q: "queue.Queue[tuple[int, str]]" = queue.Queue(maxsize=128)
+        threading.Thread(target=self._commit_text_worker, name="SamportCommitWorker", daemon=True).start()
+
+        self._media_devices = QMediaDevices(self)
+        self._media_devices.audioOutputsChanged.connect(self._setup_audio_output)
 
         self._build_launcher_ui()
         self._build_system_tray()
         self._setup_audio_output()
         self._start_udp_listener()
 
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.aboutToQuit.connect(self._on_app_about_to_quit)
+
         self._poll_timer = QTimer(self)
         self._poll_timer.timeout.connect(self._periodic_check)
         self._poll_timer.start(2000)
         self._periodic_check()
 
+    def _commit_text_worker(self) -> None:
+        while True:
+            del_count, text = self._commit_q.get()
+            b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+            self.send_daemon_cmd_sync(f"COMMIT_TEXT:{del_count}:{b64}")
+
     def _setup_audio_output(self) -> None:
         try:
+            if getattr(self, "audio_sink", None) is not None:
+                try:
+                    self.audio_sink.stop()
+                except Exception:
+                    pass
+                self.audio_sink = None
+                self.audio_io = None
             fmt = QAudioFormat()
             fmt.setSampleRate(48000)
             fmt.setChannelCount(2)
             fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
             dev = QMediaDevices.defaultAudioOutput()
-            if not dev.isNull():
+            if not dev.isNull() and dev.isFormatSupported(fmt):
                 self.audio_sink = QAudioSink(dev, fmt, self)
                 self.audio_sink.setBufferSize(19200)
                 self.audio_io = self.audio_sink.start()
         except Exception:
             self.audio_sink = None
             self.audio_io = None
+
+    def _on_app_about_to_quit(self) -> None:
+        if self.wfd_session is not None:
+            s = self.wfd_session
+            self.wfd_session = None
+            s.suppress_disconnect_cleanup = True
+            s.stop()
+            self.send_daemon_cmd_sync("STOP_WFD_DEX")
+            if self.active_wifi_ip:
+                self.send_udp_to_phone(self.active_wifi_ip, "MAC_DEX_DISCONNECTED")
+
+    def _quit_app(self) -> None:
+        self._stop_session()
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.quit()
 
     def _build_launcher_ui(self) -> None:
         self.setWindowTitle("Samport")
@@ -1354,9 +1838,6 @@ class SamportMainWindow(QMainWindow):
 
         self.phone_remote_ready = False
         self.phone_preferred_mode = 2
-        self.waiting_mirror_auth = False
-        self.pending_auth_token = ""
-        self.auth_cancel_flag = False
         samport_log("APP", f"Samport Desktop launched (log: {get_log_file_path()})")
         self._update_toggle_ui()
 
@@ -1370,12 +1851,11 @@ class SamportMainWindow(QMainWindow):
             self.tb_btn_cover.setStyleSheet(self._pill_tab_style(not self.selected_fold_inner, 11))
             self.tb_btn_inner.setStyleSheet(self._pill_tab_style(self.selected_fold_inner, 11))
 
-        if getattr(self, "waiting_mirror_auth", False):
-            self.status_lbl.setText(tr("Xác thực vân tay / mật khẩu trên điện thoại...", "Authenticate on your phone..."))
+        if getattr(self, "_is_connecting", False):
             self.status_lbl.setStyleSheet("color: #38BDF8; margin-bottom: 10px;")
             self.btn_toggle.setText(tr("Hủy", "Cancel"))
             self.btn_toggle.setStyleSheet(
-                "QPushButton { background-color: #DA3633; color: #FFFFFF; border: none; border-radius: 24px; font-weight: bold; }"
+                "QPushButton { background-color: #334155; color: #FFFFFF; border: none; border-radius: 24px; font-weight: bold; }"
             )
         elif self.wfd_session is not None and self.wfd_session.is_running:
             if self.wfd_session.wfd_mode == 0:
@@ -1417,8 +1897,43 @@ class SamportMainWindow(QMainWindow):
         self.selected_wfd_mode = mode
         self._update_toggle_ui()
         if self.wfd_session is not None:
-            self.status_lbl.setText(tr("Đang chuyển chế độ...", "Switching mode..."))
-            self._start_session()
+            self._restart_active_session_cleanly(tr("Đang chuyển chế độ...", "Switching mode..."))
+
+    def _restart_active_session_cleanly(self, status_msg: str) -> None:
+        old = self.wfd_session
+        if old is None:
+            return
+        was_wifi = old.use_wifi_lan
+        target_host = old.phone_ip
+        self.status_lbl.setText(status_msg)
+        self.is_switching_transport = True
+        self.wfd_session = None
+        old.suppress_disconnect_cleanup = True
+        old.stop()
+        if self.display_win is not None:
+            try:
+                self.display_win.close()
+            except Exception:
+                pass
+            self.display_win = None
+            self.display_widget = None
+
+        def _worker():
+            try:
+                self.send_daemon_cmd_sync("STOP_WFD_DEX")
+                time.sleep(0.45)
+                def _reopen():
+                    try:
+                        if self.wfd_session is None and not self.user_initiated_stop:
+                            self._open_display_window(use_wifi_lan=was_wifi, phone_ip=target_host, already_triggered=False)
+                            self._update_toggle_ui()
+                    finally:
+                        self.is_switching_transport = False
+                self.signals.ui_dispatch.emit(_reopen)
+            except Exception:
+                self.is_switching_transport = False
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _switch_fold_screen(self, inner: bool) -> None:
         self.selected_fold_inner = inner
@@ -1457,15 +1972,6 @@ class SamportMainWindow(QMainWindow):
             self.display_win.resize(iw, ih + 34)
 
     def _on_toggle_clicked(self) -> None:
-        if getattr(self, "waiting_mirror_auth", False):
-            self.auth_cancel_flag = True
-            tok = getattr(self, "pending_auth_token", "")
-            self.waiting_mirror_auth = False
-            self.pending_auth_token = ""
-            samport_log("AUTH", f"User cancelled Mirror auth on PC (token={tok})")
-            if tok:
-                threading.Thread(target=lambda: self.send_daemon_cmd_sync(f"CANCEL_AUTH:{tok}"), daemon=True).start()
-            self._update_toggle_ui()
         if getattr(self, "_is_connecting", False):
             self._is_connecting = False
             self._connect_gen += 1
@@ -1529,14 +2035,34 @@ class SamportMainWindow(QMainWindow):
                     return
                 host = target_ip if use_wifi else "127.0.0.1"
                 cfg = ""
+                auth_mismatch = False
                 if (not use_wifi) or probe_daemon_alive:
                     for attempt in range(3):
                         resp = self.send_daemon_cmd_to_host(host, "GET_REMOTE_CONFIG") or ""
                         if resp.startswith("REMOTE_CONFIG:"):
                             cfg = resp
                             break
+                        if resp.startswith("ERR:AUTH_") or resp == "ERR:NOT_PAIRED":
+                            auth_mismatch = True
+                            break
                         if attempt < 2:
                             time.sleep(0.25)
+
+                if auth_mismatch:
+                    samport_log("CONNECT", f"Auth v2 key mismatch at {host}:7240")
+                    def _auth_err():
+                        if self._connect_gen != my_gen:
+                            return
+                        self._is_connecting = False
+                        self._update_toggle_ui()
+                        self.status_lbl.setText(
+                            tr(
+                                "Khóa bảo mật không khớp — cắm cáp USB 1 lần để ghép nối lại",
+                                "Pairing key mismatch — plug in USB once to re-pair",
+                            )
+                        )
+                    self.signals.ui_dispatch.emit(_auth_err)
+                    return
 
                 if not cfg.startswith("REMOTE_CONFIG:"):
                     if self._connect_gen != my_gen or not self._is_connecting:
@@ -1615,12 +2141,23 @@ class SamportMainWindow(QMainWindow):
         self._connect_gen += 1
         s = self.wfd_session
         self.wfd_session = None
+        was_wired = False
+        serial = self.active_serial
         if s is not None:
+            was_wired = not s.use_wifi_lan
+            s.suppress_disconnect_cleanup = True
             s.stop()
         self._close_display_window()
         if self.active_wifi_ip:
             self.send_udp_to_phone(self.active_wifi_ip, "MAC_REQUEST_STOP")
-        threading.Thread(target=lambda: self.send_daemon_cmd_sync("STOP_WFD_DEX"), daemon=True).start()
+
+        def _cleanup_worker():
+            self.send_daemon_cmd_sync("STOP_WFD_DEX")
+            if was_wired and serial:
+                run_adb(["forward", "--remove-all"], serial)
+                run_adb(["reverse", "--remove-all"], serial)
+
+        threading.Thread(target=_cleanup_worker, daemon=True).start()
         self._update_toggle_ui()
         self.showNormal()
         self.raise_()
@@ -1663,10 +2200,11 @@ class SamportMainWindow(QMainWindow):
         vbox.setContentsMargins(0, 0, 0, 0)
         vbox.setSpacing(0)
 
-        # In Phone Mirror mode, attach a compact header bar with Màn ngoài | Màn trong switcher
+        # In Phone Mirror mode on foldables, attach compact Cover | Inner switcher bar
         self.tb_btn_cover = None
         self.tb_btn_inner = None
-        if is_phone_mode:
+        show_fold_bar = is_phone_mode and self.phone_is_foldable
+        if show_fold_bar:
             hbar = QWidget()
             hbar.setFixedHeight(34)
             hbar.setStyleSheet("background-color: #060A2E;")
@@ -1751,7 +2289,10 @@ class SamportMainWindow(QMainWindow):
         )
         vbox.addWidget(vwidget, 1)
         dwin.setCentralWidget(container)
-        dwin.resize(win_w, win_h + (34 if is_phone_mode else 0))
+        dwin.resize(win_w, win_h + (34 if show_fold_bar else 0))
+
+        if self.audio_sink is None or self.audio_io is None:
+            self._setup_audio_output()
 
         orig_close = dwin.closeEvent
 
@@ -1777,11 +2318,15 @@ class SamportMainWindow(QMainWindow):
             self.display_widget.update_frame(img)
 
     def _on_audio_pcm(self, pcm_le: bytes) -> None:
+        if self.audio_sink is None or self.audio_io is None:
+            self._setup_audio_output()
         if self.audio_io is not None:
             try:
-                self.audio_io.write(pcm_le)
+                written = self.audio_io.write(pcm_le)
+                if written < 0:
+                    self._setup_audio_output()
             except Exception:
-                pass
+                self._setup_audio_output()
 
     def _on_session_ended(self, ended_session=None) -> None:
         if ended_session is not None and self.wfd_session is not ended_session:
@@ -1832,7 +2377,8 @@ class SamportMainWindow(QMainWindow):
         try:
             with socket.create_connection((host, 7240), timeout=2.0) as s:
                 s.settimeout(recv_timeout)
-                s.sendall(f"CMD\n{cmd}\n".encode("utf-8"))
+                packet = CRYPTO.build_tcp_auth_preamble(b"CMD\n", cmd.encode("utf-8"))
+                s.sendall(packet)
                 data = bytearray()
                 while True:
                     chunk = s.recv(4096)
@@ -1855,21 +2401,26 @@ class SamportMainWindow(QMainWindow):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                s.settimeout(0.45)
+                s.settimeout(0.90)
+                signed = CRYPTO.sign_udp_text("MAC_DISCOVER").encode("utf-8")
                 for host in targets:
                     try:
-                        s.sendto(b"MAC_DISCOVER", (host, 7238))
+                        s.sendto(signed, (host, 7238))
                     except Exception:
                         pass
-                data, _ = s.recvfrom(512)
-                reply = data.decode("utf-8", errors="replace").strip()
-                if not reply.startswith("FOLD8_APK_HERE:"):
+                data, _ = s.recvfrom(2048)
+                raw_reply = data.decode("utf-8", errors="replace").strip()
+                reply = CRYPTO.verify_udp_text(raw_reply, "pc_discover")
+                if not reply or not reply.startswith("FOLD8_APK_HERE:"):
                     return None
                 parts = reply.split(":")
                 if len(parts) < 4:
                     return None
+                ip = parts[1].strip()
+                if not CRYPTO.is_valid_ipv4(ip):
+                    return None
                 return {
-                    "ip": parts[1].strip(),
+                    "ip": ip,
                     "has_perm": parts[2].strip() == "1",
                     "daemon_alive": parts[3].strip() == "1",
                     "active": len(parts) >= 5 and parts[4].strip() == "1",
@@ -1880,23 +2431,45 @@ class SamportMainWindow(QMainWindow):
             return None
 
     def send_udp_request_to_phone(self, phone_ip: str, message: str, timeout: float = 5.5) -> Optional[str]:
-        if not phone_ip:
+        if not phone_ip or not CRYPTO.is_valid_ipv4(phone_ip):
             return None
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.settimeout(timeout)
-                s.sendto(message.encode("utf-8"), (phone_ip, 7238))
-                data, _ = s.recvfrom(512)
-                return data.decode("utf-8", errors="replace").strip()
+                signed = CRYPTO.sign_udp_text(message).encode("utf-8")
+                s.sendto(signed, (phone_ip, 7238))
+                data, _ = s.recvfrom(4096)
+                raw_reply = data.decode("utf-8", errors="replace").strip()
+                if raw_reply.startswith("SENC:"):
+                    return CRYPTO.decrypt_udp_message(raw_reply, "pc_req_enc")
+                return CRYPTO.verify_udp_text(raw_reply, "pc_req_auth")
         except Exception:
             return None
+
+    def _provision_pair_key_to_device(self, target_serial: Optional[str], force_stage_apk: bool = False) -> None:
+        key_hex = CRYPTO.key_hex()
+        if len(key_hex) != 64:
+            return
+        stage_clause = (
+            'mkdir -p /sdcard/Android/data/com.fold8.dex/files && cp "$F" /sdcard/Android/data/com.fold8.dex/files/.pair_key.tmp'
+            if force_stage_apk
+            else 'if [ "$ADDED" = "1" ]; then mkdir -p /sdcard/Android/data/com.fold8.dex/files && cp "$F" /sdcard/Android/data/com.fold8.dex/files/.pair_key.tmp; fi'
+        )
+        shell_cmd = (
+            f"umask 077; K='{key_hex}'; F=/data/local/tmp/samport_pair.key; ADDED=0; "
+            f'if ! grep -qx "$K" "$F" 2>/dev/null; then '
+            f'(printf \'%s\\n\' "$K"; grep -vx "$K" "$F" 2>/dev/null | head -n 7) > "$F.tmp" && '
+            f'mv "$F.tmp" "$F" && chmod 600 "$F"; ADDED=1; fi; {stage_clause}'
+        )
+        run_adb(["shell", shell_cmd], target_serial)
 
     def _ensure_daemon_running_locked(self, target_serial: Optional[str], force_replace: bool = False) -> None:
         jar = find_resource("fold8-dex-daemon.jar")
         if not jar.exists():
             return
-        _, ps_out = run_adb(["shell", "ps -ef 2>/dev/null | grep '[F]old8DeXDaemon' || true"], target_serial)
-        is_running = bool(ps_out.strip())
+        self._provision_pair_key_to_device(target_serial)
+        rc, ps_out = run_adb_ex(["shell", "ps -ef 2>/dev/null | grep '[F]old8DeXDaemon' || true"], target_serial)
+        is_running = (rc == 0) and bool(ps_out.strip())
         if is_running and not force_replace:
             samport_log("DAEMON", "Fold8DeXDaemon already running on device -> skipping pkill/restart")
             return
@@ -1937,11 +2510,11 @@ class SamportMainWindow(QMainWindow):
                     return True
                 if resp.startswith("OK:BOOTSTRAP:"):
                     parts = resp.split(":")
-                    b_ip = parts[2] if len(parts) >= 3 and parts[2] else wifi_ip
+                    b_ip = parts[2] if len(parts) >= 3 and CRYPTO.is_valid_ipv4(parts[2]) else wifi_ip
                     b_port = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
                     if b_port > 0:
                         target = f"{b_ip}:{b_port}"
-                        _, out = run_adb(["connect", target], None, timeout=6.0)
+                        _, out = run_adb_ex(["connect", target], None, timeout=6.0)
                         if "connected to" in out.lower():
                             self._ensure_daemon_running_locked(target, force_replace=False)
                             run_adb(["shell", "settings", "put", "global", "adb_wifi_enabled", "0"], target)
@@ -1954,75 +2527,65 @@ class SamportMainWindow(QMainWindow):
         return False
 
     # -----------------------------------------------------------------------
-    # Daemon TCP :7240 & UDP :7238/:7239 Commands
+    # Daemon TCP :7240 & UDP :7238 Commands
     # -----------------------------------------------------------------------
 
     def _daemon_target_hosts(self) -> list[str]:
         hosts = []
-        is_wired = self.wfd_session is not None and not self.wfd_session.use_wifi_lan
+        is_wired = (self.wfd_session is not None and not self.wfd_session.use_wifi_lan) or (
+            self.wfd_session is None and bool(self.active_serial)
+        )
         if is_wired:
             hosts.append("127.0.0.1")
-        if self.active_wifi_ip and self.active_wifi_ip != "127.0.0.1":
+        if self.active_wifi_ip and self.active_wifi_ip != "127.0.0.1" and CRYPTO.is_valid_ipv4(self.active_wifi_ip):
             hosts.append(self.active_wifi_ip)
         if not is_wired:
             hosts.append("127.0.0.1")
         return hosts
 
     def send_daemon_cmd_sync(self, cmd: str) -> Optional[str]:
-        is_long_cmd = cmd.startswith("START_WFD_DEX:") or cmd == "STOP_WFD_DEX" or cmd.startswith("SET_FOLD_SCREEN:")
-        recv_timeout = 6.0 if is_long_cmd else 2.0
         for host in self._daemon_target_hosts():
-            try:
-                with socket.create_connection((host, 7240), timeout=2.0) as s:
-                    s.settimeout(recv_timeout)
-                    s.sendall(f"CMD\n{cmd}\n".encode("utf-8"))
-                    data = bytearray()
-                    while True:
-                        chunk = s.recv(4096)
-                        if not chunk:
-                            break
-                        data.extend(chunk)
-                        if b"\n" in chunk:
-                            break
-                    text = data.decode("utf-8", errors="replace").strip()
-                    if text:
-                        return text
-            except Exception:
-                pass
+            res = self.send_daemon_cmd_to_host(host, cmd)
+            if res:
+                return res
         return None
 
     def send_udp_to_phone(self, phone_ip: str, message: str) -> None:
-        targets = ["255.255.255.255"]
-        if phone_ip and phone_ip != "127.0.0.1" and phone_ip not in targets:
-            targets.insert(0, phone_ip)
+        if not phone_ip or phone_ip == "127.0.0.1" or not CRYPTO.is_valid_ipv4(phone_ip):
+            return
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                data = message.encode("utf-8")
-                for host in targets:
-                    try:
-                        s.sendto(data, (host, 7238))
-                    except Exception:
-                        pass
+                data = CRYPTO.sign_udp_text(message).encode("utf-8")
+                s.sendto(data, (phone_ip, 7238))
         except Exception:
             pass
 
     def _start_udp_listener(self) -> None:
         def loop() -> None:
+            s: Optional[socket.socket] = None
             try:
                 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 s.bind(("0.0.0.0", 7237))
                 while True:
-                    data, addr = s.recvfrom(1024)
-                    msg = data.decode("utf-8", errors="replace").strip()
-                    if msg.startswith("FOLD8_QUERY_USB"):
-                        has_usb = 1 if detect_physical_usb_serial() is not None else 0
-                        s.sendto(f"MAC_USB_STATUS:{has_usb}".encode(), addr)
-                    else:
-                        self.signals.udp_trigger.emit(msg)
-            except Exception:
-                pass
+                    try:
+                        data, _ = s.recvfrom(16384)
+                        raw_msg = data.decode("utf-8", errors="replace").strip()
+                        msg = CRYPTO.decrypt_udp_message(raw_msg, "pc_udp7237")
+                        if msg:
+                            self.signals.udp_trigger.emit(msg)
+                    except OSError:
+                        continue
+                    except Exception:
+                        continue
+            except Exception as exc:
+                samport_log("UDP_ERR", f"UDP :7237 bind failed: {exc}")
+            finally:
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
 
         threading.Thread(target=loop, daemon=True).start()
 
@@ -2030,34 +2593,39 @@ class SamportMainWindow(QMainWindow):
         now = time.monotonic()
         if msg.startswith("FOLD8_WFD_USB_READY:") or msg.startswith("FOLD8_WFD_READY:"):
             parts = msg.split(":")
-            if len(parts) >= 2 and parts[1]:
+            if len(parts) >= 2 and CRYPTO.is_valid_ipv4(parts[1]):
                 self.active_wifi_ip = parts[1]
             samport_log("UDP", f"Ignored unsolicited phone trigger (passive model): {msg}")
         elif msg.startswith("FOLD8_NEED_BOOTSTRAP:") or msg.startswith("FOLD8_NEED_DAEMON_BOOTSTRAP:"):
             parts = msg.split(":")
-            if len(parts) >= 3 and parts[1]:
+            if len(parts) >= 3 and CRYPTO.is_valid_ipv4(parts[1]):
                 if self.wfd_session is not None or self._is_connecting:
                     samport_log("BOOTSTRAP", f"Ignored UDP bootstrap ({msg}) while session/Connect is active")
                     return
                 ip = parts[1].strip()
                 port = int(parts[2].strip()) if parts[2].strip().isdigit() else 0
                 self.active_wifi_ip = ip
-                samport_log("BOOTSTRAP", f"Phone requested passive wireless daemon bootstrap ({ip}:{port})")
+                samport_log("BOOTSTRAP", f"Paired phone requested passive wireless daemon bootstrap ({ip}:{port})")
+
                 def _boot_worker():
                     with self._daemon_recovery_lock:
                         if (self.send_daemon_cmd_to_host(ip, "PING") or "").startswith("PONG"):
                             return
                         if port > 0:
                             target = f"{ip}:{port}"
-                            _, out = run_adb(["connect", target], None, timeout=6.0)
+                            _, out = run_adb_ex(["connect", target], None, timeout=6.0)
                             if "connected to" in out.lower():
                                 self._ensure_daemon_running_locked(target, force_replace=False)
                                 run_adb(["shell", "settings", "put", "global", "adb_wifi_enabled", "0"], target)
                                 run_adb(["disconnect", target], None, timeout=3.0)
                                 self.send_udp_request_to_phone(ip, "MAC_SYNC_CONFIG", timeout=1.8)
+
                 threading.Thread(target=_boot_worker, daemon=True).start()
         elif msg.startswith("FOLD8_STOP_DEX:") or msg.startswith("FOLD8_WFD_STOPPED"):
-            samport_log("SESSION", f"Received stop signal from phone: {msg}")
+            if (now - self._last_stop_udp_ts) < 0.8 or self.wfd_session is None:
+                return
+            self._last_stop_udp_ts = now
+            samport_log("SESSION", f"Received stop signal from paired phone: {msg}")
             self._stop_session()
         elif msg.startswith("FOLD8_NOTIF:"):
             self._process_incoming_notification(msg[len("FOLD8_NOTIF:"):])
@@ -2065,41 +2633,55 @@ class SamportMainWindow(QMainWindow):
             self._process_incoming_handoff_url(msg[len("FOLD8_HANDOFF_URL:"):])
 
     def _periodic_check(self) -> None:
+        with self._periodic_lock:
+            if self._periodic_in_flight:
+                return
+            self._periodic_in_flight = True
+
         def worker() -> None:
-            usb_serial = detect_physical_usb_serial()
-            if usb_serial and self.auto_provisioned_serial != usb_serial:
-                self.auto_provisioned_serial = usb_serial
-                self.active_serial = usb_serial
-                self._provision_phone(usb_serial)
-
-            if self.wfd_session is not None and self.wfd_session.is_running:
-                if self.wfd_session.use_wifi_lan and usb_serial and not self.is_switching_transport:
-                    self.is_switching_transport = True
+            try:
+                usb_serial = detect_physical_usb_serial()
+                if usb_serial and self.auto_provisioned_serial != usb_serial:
                     self.active_serial = usb_serial
-                    self.signals.ui_dispatch.emit(
-                        lambda: (
-                            self._open_display_window(use_wifi_lan=False, phone_ip="127.0.0.1", already_triggered=False),
-                            setattr(self, "is_switching_transport", False),
-                        )
-                    )
-                    return
-                if self.wfd_session.wfd_mode == 0:
-                    self._poll_phone_display_size()
-            elif usb_serial:
-                self.active_serial = usb_serial
-                run_adb(["forward", "tcp:7240", "tcp:7240"], usb_serial)
+                    if self._provision_phone(usb_serial):
+                        self.auto_provisioned_serial = usb_serial
 
-            now_mono = time.monotonic()
-            if (not self.active_wifi_ip) or (now_mono - self._last_udp_discovery_ts >= 12.0):
-                self._last_udp_discovery_ts = now_mono
-                probe = self.probe_phone_apk_over_udp()
-                if probe is not None and probe["ip"]:
-                    self.active_wifi_ip = probe["ip"]
-                    self.phone_remote_ready = probe["ready"]
-                    self.phone_preferred_mode = probe["mode"]
-                    self.signals.status_updated.emit()
+                if self.wfd_session is not None and self.wfd_session.is_running:
+                    if self.wfd_session.use_wifi_lan and usb_serial and not self.is_switching_transport:
+                        self.is_switching_transport = True
+                        self.active_serial = usb_serial
 
-            self._poll_continuity_state()
+                        def _do_usb_handover():
+                            try:
+                                if self.wfd_session is not None and not self.user_initiated_stop:
+                                    self._open_display_window(use_wifi_lan=False, phone_ip="127.0.0.1", already_triggered=False)
+                            finally:
+                                self.is_switching_transport = False
+
+                        self.signals.ui_dispatch.emit(_do_usb_handover)
+                        return
+                    if self.wfd_session.wfd_mode == 0:
+                        self._poll_phone_display_size()
+                elif usb_serial:
+                    self.active_serial = usb_serial
+                    run_adb(["forward", "tcp:7240", "tcp:7240"], usb_serial)
+                else:
+                    self.active_serial = None
+
+                now_mono = time.monotonic()
+                if (not self.active_wifi_ip) or (now_mono - self._last_udp_discovery_ts >= 12.0):
+                    self._last_udp_discovery_ts = now_mono
+                    probe = self.probe_phone_apk_over_udp()
+                    if probe is not None and probe["ip"]:
+                        self.active_wifi_ip = probe["ip"]
+                        self.phone_remote_ready = probe["ready"]
+                        self.phone_preferred_mode = probe["mode"]
+                        self.signals.status_updated.emit()
+
+                self._poll_continuity_state()
+            finally:
+                with self._periodic_lock:
+                    self._periodic_in_flight = False
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2122,17 +2704,26 @@ class SamportMainWindow(QMainWindow):
         except Exception:
             pass
 
-    def _provision_phone(self, serial: str) -> None:
+    def _provision_phone(self, serial: str) -> bool:
         with self._daemon_recovery_lock:
             if self.wfd_session is not None:
-                return
-            apk = find_resource("Samport.apk")
-            if apk.exists():
-                run_adb(["install", "-r", str(apk)], serial, timeout=25.0)
-                run_adb(["shell", "pm", "grant", "com.fold8.dex", "android.permission.WRITE_SECURE_SETTINGS"], serial)
-                run_adb(["shell", "pm", "grant", "com.fold8.dex", "android.permission.POST_NOTIFICATIONS"], serial)
-                run_adb(["shell", "dumpsys", "deviceidle", "whitelist", "+com.fold8.dex"], serial)
-            self._ensure_daemon_running_locked(serial, force_replace=False)
+                return False
+            try:
+                apk = find_resource("Samport.apk")
+                installed_apk = False
+                if apk.exists():
+                    run_adb(["install", "-r", str(apk)], serial, timeout=25.0)
+                    run_adb(["shell", "pm", "grant", "com.fold8.dex", "android.permission.WRITE_SECURE_SETTINGS"], serial)
+                    run_adb(["shell", "pm", "grant", "com.fold8.dex", "android.permission.POST_NOTIFICATIONS"], serial)
+                    run_adb(["shell", "dumpsys", "deviceidle", "whitelist", "+com.fold8.dex"], serial)
+                    installed_apk = True
+                if installed_apk:
+                    self._provision_pair_key_to_device(serial, force_stage_apk=True)
+                self._ensure_daemon_running_locked(serial, force_replace=False)
+                return True
+            except Exception as exc:
+                samport_log("PROVISION_ERR", f"Provision failed: {exc}")
+                return False
 
     def _send_dex_keyevent(self, keycode: int) -> None:
         threading.Thread(
@@ -2147,11 +2738,10 @@ class SamportMainWindow(QMainWindow):
         ).start()
 
     def _commit_text_sync(self, del_count: int, text: str) -> None:
-        b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
-        threading.Thread(
-            target=lambda: self.send_daemon_cmd_sync(f"COMMIT_TEXT:{del_count}:{b64}"),
-            daemon=True,
-        ).start()
+        try:
+            self._commit_q.put_nowait((del_count, text))
+        except queue.Full:
+            pass
 
     def _handle_command_shortcut(self, action: str) -> None:
         if action == "CAPTURE_SCREENSHOT":
@@ -2205,7 +2795,8 @@ class SamportMainWindow(QMainWindow):
                 for host in self._daemon_target_hosts():
                     try:
                         with socket.create_connection((host, 7240), timeout=4.0) as s:
-                            hdr = b"FILE" + struct.pack(">I", len(name_bytes)) + name_bytes + struct.pack(">Q", fsize)
+                            auth_hdr = CRYPTO.build_tcp_auth_preamble(b"FILE")
+                            hdr = auth_hdr + struct.pack(">I", len(name_bytes)) + name_bytes + struct.pack(">Q", fsize)
                             s.sendall(hdr)
                             with open(p, "rb") as f:
                                 while True:
@@ -2339,7 +2930,7 @@ class SamportMainWindow(QMainWindow):
         menu.addSeparator()
 
         act_quit = QAction(tr("Thoát Samport", "Quit Samport"), self)
-        act_quit.triggered.connect(QApplication.instance().quit)
+        act_quit.triggered.connect(self._quit_app)
         menu.addAction(act_quit)
 
         tray.setContextMenu(menu)
@@ -2360,11 +2951,12 @@ class SamportMainWindow(QMainWindow):
             pass
 
     def _set_dex_resolution(self, key: str) -> None:
+        changed = (getattr(self, "selected_dex_res", "auto") != key)
         self.selected_dex_res = key
         for k, act in getattr(self, "_res_actions", {}).items():
             act.setChecked(k == key)
-        if self.wfd_session is not None and self.selected_wfd_mode == 2:
-            self._start_session()
+        if changed and self.wfd_session is not None and self.wfd_session.wfd_mode == 2:
+            self._restart_active_session_cleanly(tr("Đang đổi độ phân giải...", "Switching resolution..."))
 
     def _update_tray_ui(self) -> None:
         if self.tray_icon is None:
@@ -2407,6 +2999,9 @@ class SamportMainWindow(QMainWindow):
         if not resp or not resp.startswith("STATE:"):
             if self.last_phone_seen_ts > 0 and (now - self.last_phone_seen_ts) > 10.0:
                 self.phone_battery = -1
+                if self.phone_remote_ready:
+                    self.phone_remote_ready = False
+                    self.signals.status_updated.emit()
                 self.signals.continuity_updated.emit()
             if (
                 self.proximity_lock_enabled
@@ -2460,6 +3055,24 @@ class SamportMainWindow(QMainWindow):
                 if self.wfd_session is None:
                     self.selected_wfd_mode = new_mode
                 self.signals.status_updated.emit()
+        if len(parts) >= 16 and self.wfd_session is not None and self.wfd_session.wfd_mode == 0:
+            dim_parts = parts[15].strip().split("x")
+            if len(dim_parts) == 2:
+                try:
+                    pw = float(dim_parts[0])
+                    ph = float(dim_parts[1])
+                    if pw >= 320.0 and ph >= 320.0:
+                        old_w, old_h = self.phone_logical_size
+                        if abs(old_w - pw) > 20.0 or abs(old_h - ph) > 20.0:
+                            self.phone_logical_size = (pw, ph)
+                            if self.phone_is_foldable:
+                                is_inner = min(pw, ph) >= 1600.0
+                                if self.selected_fold_inner != is_inner:
+                                    self.selected_fold_inner = is_inner
+                                    self.signals.status_updated.emit()
+                            self.signals.ui_dispatch.emit(self._apply_phone_window_geometry)
+                except Exception:
+                    pass
 
         self.signals.continuity_updated.emit()
 
@@ -2476,6 +3089,17 @@ class SamportMainWindow(QMainWindow):
         self.last_presented_call_state = call_st
         if call_st == 1 and prev_call != 1:
             self.signals.incoming_call.emit(caller)
+        elif call_st != 1 and prev_call == 1:
+            self.signals.ui_dispatch.emit(self._dismiss_incoming_call_dialog)
+
+    def _dismiss_incoming_call_dialog(self) -> None:
+        dlg = self._call_dialog
+        self._call_dialog = None
+        if dlg is not None:
+            try:
+                dlg.close()
+            except Exception:
+                pass
 
     def _process_incoming_notification(self, payload: str) -> None:
         parts = payload.split(":")
@@ -2486,12 +3110,14 @@ class SamportMainWindow(QMainWindow):
         text = self._decode_b64_utf8(parts[2]).strip()
         pkg = self._decode_b64_utf8(parts[4]).strip() if len(parts) >= 5 else ""
 
+        now = time.monotonic()
         dedup_key = f"{pkg}|{app_label}|{title}|{text}"
-        if dedup_key in self._recent_notif_keys:
+        prev_ts = self._recent_notif_keys.get(dedup_key)
+        if prev_ts is not None and (now - prev_ts) < 8.0:
             return
-        self._recent_notif_keys.append(dedup_key)
-        if len(self._recent_notif_keys) > 30:
-            self._recent_notif_keys.pop(0)
+        self._recent_notif_keys[dedup_key] = now
+        if len(self._recent_notif_keys) > 48:
+            self._recent_notif_keys = {k: v for k, v in self._recent_notif_keys.items() if (now - v) < 15.0}
 
         disp_title = title or app_label or self.phone_device_name
         source_tag = tr(f"từ {self.phone_device_name}", f"from {self.phone_device_name}")
@@ -2500,7 +3126,7 @@ class SamportMainWindow(QMainWindow):
 
     def _process_incoming_handoff_url(self, b64_url: str) -> None:
         url = self._decode_b64_utf8(b64_url).strip()
-        if not url:
+        if not CRYPTO.is_valid_http_url(url):
             return
         now = time.monotonic()
         if url == self._last_handoff_url and (now - self._last_handoff_ts) < 4.0:
@@ -2514,28 +3140,38 @@ class SamportMainWindow(QMainWindow):
         )
 
     def _present_incoming_call_dialog(self, caller: str) -> None:
+        self._dismiss_incoming_call_dialog()
         disp = caller or tr("Số đang gọi đến", "Incoming Caller")
-        box = QMessageBox(self)
+        box = QMessageBox(None)
+        box.setWindowModality(Qt.WindowModality.NonModal)
+        box.setWindowFlags(box.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
         box.setWindowTitle(tr("Cuộc gọi đến", "Incoming Call"))
         box.setText(tr(f"Người gọi: {disp}\nBạn muốn xử lý cuộc gọi này như thế nào?", f"Caller: {disp}\nHow would you like to handle this call?"))
         btn_ans = box.addButton(tr("Nghe máy (Loa ngoài)", "Answer (Speakerphone)"), QMessageBox.ButtonRole.AcceptRole)
         btn_rej = box.addButton(tr("Từ chối cuộc gọi", "Reject Call"), QMessageBox.ButtonRole.DestructiveRole)
         btn_sms = box.addButton(tr("Từ chối & Nhắn SMS bận", "Reject & Send Busy SMS"), QMessageBox.ButtonRole.ActionRole)
         box.addButton(tr("Đóng", "Dismiss"), QMessageBox.ButtonRole.RejectRole)
-        box.exec()
-        clicked = box.clickedButton()
-        if clicked == btn_ans:
-            threading.Thread(target=lambda: self.send_daemon_cmd_sync("CALL_ACTION:ANSWER_SPEAKER"), daemon=True).start()
-        elif clicked == btn_rej:
-            threading.Thread(target=lambda: self.send_daemon_cmd_sync("CALL_ACTION:REJECT"), daemon=True).start()
-        elif clicked == btn_sms:
-            threading.Thread(target=lambda: self.send_daemon_cmd_sync("CALL_ACTION:REJECT_SMS"), daemon=True).start()
+
+        def _on_btn(btn) -> None:
+            if btn == btn_ans:
+                threading.Thread(target=lambda: self.send_daemon_cmd_sync("CALL_ACTION:ANSWER_SPEAKER"), daemon=True).start()
+            elif btn == btn_rej:
+                threading.Thread(target=lambda: self.send_daemon_cmd_sync("CALL_ACTION:REJECT"), daemon=True).start()
+            elif btn == btn_sms:
+                threading.Thread(target=lambda: self.send_daemon_cmd_sync("CALL_ACTION:REJECT_SMS"), daemon=True).start()
+            if self._call_dialog is box:
+                self._call_dialog = None
+
+        box.buttonClicked.connect(_on_btn)
+        self._call_dialog = box
+        box.show()
 
     def _request_phone_binary_image(self, magic4: bytes) -> Optional[bytes]:
         for host in self._daemon_target_hosts():
             try:
                 with socket.create_connection((host, 7240), timeout=4.0) as s:
-                    s.sendall(magic4)
+                    s.settimeout(5.0)
+                    s.sendall(CRYPTO.build_tcp_auth_preamble(magic4))
                     hdr = bytearray()
                     while len(hdr) < 8:
                         c = s.recv(8 - len(hdr))
@@ -2620,7 +3256,8 @@ class SamportMainWindow(QMainWindow):
             for host in self._daemon_target_hosts():
                 try:
                     with socket.create_connection((host, 7240), timeout=4.0) as s:
-                        s.sendall(b"PIMG" + struct.pack(">I", len(png_bytes)) + png_bytes)
+                        s.settimeout(5.0)
+                        s.sendall(CRYPTO.build_tcp_auth_preamble(b"PIMG") + struct.pack(">I", len(png_bytes)) + png_bytes)
                         resp = s.recv(512).decode("utf-8", errors="replace")
                         if resp.startswith("OK:"):
                             self.signals.toast_message.emit(
@@ -2659,7 +3296,7 @@ class SamportMainWindow(QMainWindow):
             resp = self.send_daemon_cmd_sync("GET_BROWSER_URL")
             if resp and resp.startswith("BROWSER_URL:"):
                 url = self._decode_b64_utf8(resp[len("BROWSER_URL:"):]).strip()
-                if url:
+                if CRYPTO.is_valid_http_url(url):
                     webbrowser.open(url)
                     self.signals.toast_message.emit(
                         tr("Đã mở trang web từ điện thoại lên PC", "Opened Phone Web Page on PC"),
@@ -2669,32 +3306,50 @@ class SamportMainWindow(QMainWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def _toggle_hotspot_menu(self) -> None:
-        val = "0" if self.phone_hotspot else "1"
-        self.phone_hotspot = not self.phone_hotspot
-        self._update_tray_ui()
-        threading.Thread(target=lambda: self.send_daemon_cmd_sync(f"TOGGLE_HOTSPOT:{val}"), daemon=True).start()
+        want_on = not self.phone_hotspot
+        val = "1" if want_on else "0"
+
+        def worker() -> None:
+            resp = self.send_daemon_cmd_sync(f"TOGGLE_HOTSPOT:{val}") or ""
+            if resp.startswith("OK:"):
+                self.phone_hotspot = want_on
+            self.signals.continuity_updated.emit()
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _toggle_dnd_menu(self) -> None:
-        val = "0" if self.phone_dnd else "1"
-        self.phone_dnd = not self.phone_dnd
-        self._update_tray_ui()
-        threading.Thread(target=lambda: self.send_daemon_cmd_sync(f"SET_DND:{val}"), daemon=True).start()
+        want_on = not self.phone_dnd
+        val = "1" if want_on else "0"
+
+        def worker() -> None:
+            resp = self.send_daemon_cmd_sync(f"SET_DND:{val}") or ""
+            if resp.startswith("OK:"):
+                self.phone_dnd = want_on
+            self.signals.continuity_updated.emit()
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _ring_phone_menu(self) -> None:
-        threading.Thread(
-            target=lambda: (
-                self.send_daemon_cmd_sync("RING_PHONE:AUTO"),
+        def worker() -> None:
+            resp = self.send_daemon_cmd_sync("RING_PHONE:AUTO") or ""
+            if resp.startswith("OK:"):
                 self.signals.toast_message.emit(
                     tr("Đã gửi lệnh đổ chuông tìm điện thoại", "Triggered Find My Phone Ring"),
                     tr("Nhấn lại mục này để tắt chuông sớm", "Click again to stop ringing early"),
-                ),
-            ),
-            daemon=True,
-        ).start()
+                )
+            else:
+                self.signals.toast_message.emit(
+                    tr("Không thể kết nối tới điện thoại", "Cannot Reach Phone"),
+                    tr("Kiểm tra kết nối USB hoặc Wi-Fi", "Check USB or Wi-Fi connection"),
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _toggle_proximity_lock_menu(self) -> None:
         self.proximity_lock_enabled = not self.proximity_lock_enabled
         self.did_trigger_proximity_lock = False
+        if self.proximity_lock_enabled:
+            self.last_phone_seen_ts = time.monotonic()
         self._update_tray_ui()
 
     def _lock_pc_screen_now(self) -> None:

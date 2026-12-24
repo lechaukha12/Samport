@@ -40,14 +40,22 @@ import java.lang.reflect.Method;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -68,6 +76,7 @@ public final class Fold8DeXDaemon {
     private static volatile Method sInjectInputEventMethod;
     private static volatile Method sKeyEventObtainMethod;
     private static volatile Method sKeyEventSetDisplayIdMethod;
+    private static volatile Method sMotionEventSetActionButtonMethod;
     private static volatile Object sDisplayManagerGlobal;
     private static volatile Method sGetDisplayIdsMethod;
     private static volatile Method sGetDisplayInfoMethod;
@@ -101,14 +110,43 @@ public final class Fold8DeXDaemon {
     private static final ConcurrentHashMap<String, byte[]> sCurtainPngCache = new ConcurrentHashMap<>();
     private static final Object sCurtainLock = new Object();
     private static final Object sTouchGrabLock = new Object();
+    private static final Object sMirrorStateLock = new Object();
+    private static final Object sSessionLock = new Object();
+    private static final Object sScreencapLock = new Object();
     private static final List<FileInputStream> sGrabbedTouchStreams = new ArrayList<>();
     private static final List<TouchDeviceSpec> sPhysicalTouchDevices = new ArrayList<>();
     private static final List<String> sPowerKeyDevices = new ArrayList<>();
     private static volatile int sSavedMusicVolume = -1;
+    private static volatile int sSavedRingVolume = -1;
     private static volatile boolean sDeviceStateOverridden = false;
     private static volatile boolean sOriginalSettingsSaved = false;
     private static volatile int sOrigShowImeWithHardKeyboard = -1;
     private static volatile int sOrigStayOnWhilePluggedIn = -1;
+    private static final String ORIG_SETTINGS_FILE = "/data/local/tmp/samport_orig_settings.conf";
+    private static final String PAIR_KEY_FILE = "/data/local/tmp/samport_pair.key";
+    private static final int MAX_PAIRED_KEYS = 8;
+    private static volatile List<byte[]> sCachedPairKeys = new ArrayList<>();
+    private static volatile long sCachedPairKeyMtime = -1L;
+    private static volatile long sCachedPairKeyLen = -1L;
+    private static volatile byte[] sPairedDesktopKey = null;
+    private static volatile String sPairedDesktopIP = "";
+    private static final ExecutorService sUdpExecutor = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "SamportUdpWorker");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final ExecutorService sCommitTextExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "SamportCommitText");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final ScheduledExecutorService sClipRestoreScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "SamportClipRestore");
+        t.setDaemon(true);
+        return t;
+    });
+    private static volatile String sSavedBurstClipboard = null;
+    private static volatile ScheduledFuture<?> sClipRestoreFuture = null;
     private static volatile RandomAccessFile sInstanceLockRaf = null;
     private static volatile FileLock sInstanceFileLock = null;
     private static volatile long sDaemonStartUptimeMs = 0L;
@@ -146,8 +184,9 @@ public final class Fold8DeXDaemon {
     private static volatile String sMediaTitle = "";
     private static volatile String sMediaArtist = "";
     private static volatile int sMediaPlaying = 0;
-    private static volatile String sPendingNotifPayload = "";
-    private static volatile String sPendingHandoffUrlB64 = "";
+    private static final Deque<String> sPendingNotifQueue = new ArrayDeque<>();
+    private static final Deque<String> sPendingHandoffQueue = new ArrayDeque<>();
+    private static final int MAX_PENDING_QUEUE = 16;
     private static volatile boolean sIsRingingFindPhone = false;
     private static volatile String sDeviceName = "Samsung Galaxy";
     private static volatile int sIsFoldableDevice = 0;
@@ -181,28 +220,42 @@ public final class Fold8DeXDaemon {
         }
         sDaemonStartUptimeMs = SystemClock.elapsedRealtime();
         installLifecycleHooks();
-        System.out.println("[Fold8DeXDaemon] Starting on UDP :" + DAEMON_PORT + " and TCP :" + TCP_PORT + " (pid=" + android.os.Process.myPid() + ")");
+        System.out.println("[Fold8DeXDaemon] Starting on UDP 127.0.0.1:" + DAEMON_PORT + " and TCP 0.0.0.0:" + TCP_PORT + " (pid=" + android.os.Process.myPid() + ")");
         loadPersistedRemoteConfig();
+        loadPairKeysIfChanged();
         logAction("DAEMON", "Fold8DeXDaemon started (pid=" + android.os.Process.myPid()
-                + ", ready=" + sRemoteReady + ", mode=" + (sPreferredWfdMode == 0 ? "Mirror" : "DeX") + ")");
+                + ", ready=" + sRemoteReady + ", mode=" + (sPreferredWfdMode == 0 ? "Mirror" : "DeX")
+                + ", paired=" + (!sCachedPairKeys.isEmpty()) + ", keys=" + sCachedPairKeys.size() + ")");
         initReflectionHandles();
         initDeviceProfile();
+        restoreOrphanedUserSettingsOnStartup();
         updateFastSysfsTelemetry();
         ensurePhysicalTouchNotStuckOff();
         startTcpServerThread();
         startContinuityMonitorThread();
 
-        try (DatagramSocket socket = new DatagramSocket(DAEMON_PORT, InetAddress.getByName("0.0.0.0"))) {
+        // Bind UDP :7239 strictly to loopback (127.0.0.1) — NEVER exposed on LAN!
+        try (DatagramSocket socket = new DatagramSocket(DAEMON_PORT, InetAddress.getByName("127.0.0.1"))) {
             byte[] buf = new byte[65507];
             while (true) {
                 try {
                     DatagramPacket pkt = new DatagramPacket(buf, buf.length);
                     socket.receive(pkt);
-                    String cmd = new String(pkt.getData(), 0, pkt.getLength(), StandardCharsets.UTF_8).trim();
-                    String reply = handleCommand(cmd);
-                    byte[] out = reply.getBytes(StandardCharsets.UTF_8);
-                    DatagramPacket resp = new DatagramPacket(out, out.length, pkt.getAddress(), pkt.getPort());
-                    socket.send(resp);
+                    if (!pkt.getAddress().isLoopbackAddress()) continue;
+                    final String rawCmd = new String(pkt.getData(), 0, pkt.getLength(), StandardCharsets.UTF_8).trim();
+                    final InetAddress replyAddr = pkt.getAddress();
+                    final int replyPort = pkt.getPort();
+                    sUdpExecutor.execute(() -> {
+                        try {
+                            String reply = handleLocalLoopbackUdpCommand(rawCmd);
+                            if (reply == null) return;
+                            byte[] out = reply.getBytes(StandardCharsets.UTF_8);
+                            DatagramPacket resp = new DatagramPacket(out, out.length, replyAddr, replyPort);
+                            socket.send(resp);
+                        } catch (Throwable t) {
+                            logAction("DAEMON_ERR", "UDP worker error: " + t);
+                        }
+                    });
                 } catch (Throwable t) {
                     logAction("DAEMON_ERR", "UDP loop error: " + t);
                     t.printStackTrace();
@@ -213,6 +266,99 @@ public final class Fold8DeXDaemon {
             e.printStackTrace();
             System.exit(1);
         }
+    }
+
+    private static List<byte[]> loadPairKeysIfChanged() {
+        try {
+            File f = new File(PAIR_KEY_FILE);
+            if (!f.exists() || !f.canRead()) {
+                return sCachedPairKeys;
+            }
+            long mtime = f.lastModified();
+            long len = f.length();
+            if (!sCachedPairKeys.isEmpty() && mtime == sCachedPairKeyMtime && len == sCachedPairKeyLen) {
+                return sCachedPairKeys;
+            }
+            java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
+            List<byte[]> loaded = new ArrayList<>();
+            try (BufferedReader br = new BufferedReader(new FileReader(f))) {
+                String line;
+                while ((line = br.readLine()) != null && loaded.size() < MAX_PAIRED_KEYS) {
+                    String clean = line.trim().toLowerCase(java.util.Locale.US);
+                    if (seen.contains(clean)) continue;
+                    byte[] parsed = SamportCrypto.parseHexKey(clean);
+                    if (parsed != null) {
+                        seen.add(clean);
+                        loaded.add(parsed);
+                    }
+                }
+            }
+            if (!loaded.isEmpty()) {
+                sCachedPairKeys = loaded;
+                sCachedPairKeyMtime = mtime;
+                sCachedPairKeyLen = len;
+            }
+        } catch (Throwable ignored) {}
+        return sCachedPairKeys;
+    }
+
+    private static boolean isAllowedLocalUdpCommand(String cmd) {
+        return "PING".equals(cmd)
+                || "GET_REMOTE_CONFIG".equals(cmd)
+                || "STOP_WFD_DEX".equals(cmd)
+                || cmd.startsWith("SET_REMOTE_CONFIG:")
+                || cmd.startsWith("LOG_ACTION:")
+                || cmd.startsWith("PUSH_NOTIF:")
+                || cmd.startsWith("PUSH_HANDOFF_URL:");
+    }
+
+    private static void cleanupStagedApkKeyIfPresent() {
+        try {
+            File f = new File("/sdcard/Android/data/com.fold8.dex/files/.pair_key.tmp");
+            if (f.exists()) {
+                f.delete();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static String handleLocalLoopbackUdpCommand(String rawCmd) {
+        if (rawCmd == null || rawCmd.isEmpty()) return "ERR:EMPTY";
+        String cmd = rawCmd;
+        List<byte[]> pairKeys = loadPairKeysIfChanged();
+        if (rawCmd.startsWith("SAUTH:")) {
+            if (pairKeys.isEmpty()) return "ERR:NOT_PAIRED";
+            String verified = null;
+            for (byte[] k : pairKeys) {
+                verified = SamportCrypto.verifyUdpText(k, rawCmd, "daemon7239");
+                if (verified != null) break;
+            }
+            if (verified == null) return "ERR:AUTH_FAILED";
+            cmd = verified;
+            cleanupStagedApkKeyIfPresent();
+        } else if (!pairKeys.isEmpty() && !"PING".equals(rawCmd)) {
+            return "ERR:AUTH_REQUIRED";
+        }
+        // Only allow the minimal local APK control surface on loopback UDP :7239
+        if (!isAllowedLocalUdpCommand(cmd)) {
+            return "ERR:FORBIDDEN_ON_UDP";
+        }
+        return handleCommand(cmd);
+    }
+
+    private static void sendEncryptedPushToPairedDesktop(final String payload) {
+        final List<byte[]> keys = loadPairKeysIfChanged();
+        final byte[] key = (sPairedDesktopKey != null) ? sPairedDesktopKey : (keys.isEmpty() ? null : keys.get(0));
+        final String targetIP = sPairedDesktopIP;
+        if (key == null || targetIP == null || !SamportCrypto.isValidIPv4(targetIP)) return;
+        sUdpExecutor.execute(() -> {
+            try (DatagramSocket sock = new DatagramSocket()) {
+                String enc = SamportCrypto.encryptUdpMessage(key, payload);
+                if (enc == null) return;
+                byte[] data = enc.getBytes(StandardCharsets.UTF_8);
+                DatagramPacket pkt = new DatagramPacket(data, data.length, InetAddress.getByName(targetIP), 7237);
+                sock.send(pkt);
+            } catch (Throwable ignored) {}
+        });
     }
 
     private static boolean acquireSingleInstanceLock() {
@@ -248,12 +394,19 @@ public final class Fold8DeXDaemon {
                     + ", uptime=" + upSec + "s, activeMode=" + sActiveWfdMode + ")");
             try {
                 if (sActiveWfdMode == 0 || sMirrorCurtainActive) {
-                    deactivateMirrorCurtainAndGrab();
+                    deactivateMirrorCurtainAndGrab(true);
                 }
             } catch (Throwable ignored) {}
             try {
-                restoreOriginalUserSettingsIfNeeded();
+                if (sDeviceStateOverridden) {
+                    sDeviceStateOverridden = false;
+                    runExec(3000, "cmd", "device_state", "state", "reset");
+                }
             } catch (Throwable ignored) {}
+            try { clearHighQualityWfdConfig(); } catch (Throwable ignored) {}
+            try { restoreOriginalMusicVolumeIfNeeded(); } catch (Throwable ignored) {}
+            try { restoreFindMyPhoneVolumesIfNeeded(); } catch (Throwable ignored) {}
+            try { restoreOriginalUserSettingsIfNeeded(); } catch (Throwable ignored) {}
         }, "SamportShutdownHook"));
     }
 
@@ -283,6 +436,10 @@ public final class Fold8DeXDaemon {
 
         try {
             sKeyEventSetDisplayIdMethod = InputEvent.class.getMethod("setDisplayId", int.class);
+        } catch (Throwable ignored) {}
+
+        try {
+            sMotionEventSetActionButtonMethod = MotionEvent.class.getMethod("setActionButton", int.class);
         } catch (Throwable ignored) {}
 
         try {
@@ -438,16 +595,11 @@ public final class Fold8DeXDaemon {
             if (!name.isEmpty() && !"null".equalsIgnoreCase(name)) {
                 sDeviceName = name;
             }
-            String sfDisplays = runShell("dumpsys SurfaceFlinger --display-id 2>/dev/null | grep -c '^Display '").trim();
-            int physCount = 0;
-            try { physCount = Integer.parseInt(sfDisplays); } catch (Throwable ignored) {}
-            if (physCount >= 2) {
+            String states = runExec(3000, "cmd", "device_state", "print-states");
+            if (states.contains("CLOSED") && states.contains("OPENED")) {
                 sIsFoldableDevice = 1;
             } else {
-                String states = runShell("cmd device_state print-states 2>/dev/null");
-                if (states.contains("CLOSED") && states.contains("OPENED")) {
-                    sIsFoldableDevice = 1;
-                }
+                sIsFoldableDevice = 0;
             }
             discoverPhysicalTouchDevices();
         } catch (Throwable ignored) {}
@@ -455,7 +607,8 @@ public final class Fold8DeXDaemon {
 
     private static void discoverPhysicalTouchDevices() {
         List<TouchDeviceSpec> foundTouch = new ArrayList<>();
-        List<String> foundPowerKeys = new ArrayList<>();
+        List<String> foundDedicatedPowerKeys = new ArrayList<>();
+        List<String> foundFallbackPowerKeys = new ArrayList<>();
         try {
             // IMPORTANT: use runShellMultiline so line breaks are preserved!
             String out = runShellMultiline("getevent -p 2>/dev/null");
@@ -464,6 +617,9 @@ public final class Fold8DeXDaemon {
             int curMaxX = 4095;
             int curMaxY = 4095;
             boolean curHasPowerKey = false;
+            boolean curHasVolumeKeys = false;
+            boolean inKeySection = false;
+            boolean inAbsSection = false;
             Pattern maxPat = Pattern.compile("max\\s+(\\d+)");
             for (String rawLine : out.split("\n")) {
                 String line = rawLine.trim();
@@ -472,7 +628,11 @@ public final class Fold8DeXDaemon {
                         if (isPhysicalTouchscreenName(curName)) {
                             foundTouch.add(new TouchDeviceSpec(curPath, curName, curMaxX, curMaxY));
                         } else if (curHasPowerKey && isPhysicalPowerKeyName(curName)) {
-                            foundPowerKeys.add(curPath);
+                            if (!curHasVolumeKeys) {
+                                foundDedicatedPowerKeys.add(curPath);
+                            } else {
+                                foundFallbackPowerKeys.add(curPath);
+                            }
                         }
                     }
                     int colon = line.indexOf(':');
@@ -481,32 +641,68 @@ public final class Fold8DeXDaemon {
                     curMaxX = 4095;
                     curMaxY = 4095;
                     curHasPowerKey = false;
+                    curHasVolumeKeys = false;
+                    inKeySection = false;
+                    inAbsSection = false;
                 } else if (line.startsWith("name:")) {
                     curName = line.substring("name:".length()).replace("\"", "").trim();
-                } else if (line.startsWith("0035 ")) {
-                    Matcher m = maxPat.matcher(line);
-                    if (m.find()) {
-                        try { curMaxX = Integer.parseInt(m.group(1)); } catch (Throwable ignored) {}
+                    inKeySection = false;
+                    inAbsSection = false;
+                } else if (line.startsWith("KEY (0001):")) {
+                    inKeySection = true;
+                    inAbsSection = false;
+                    if (line.contains("0074")) curHasPowerKey = true;
+                    if (line.contains("0072") || line.contains("0073")) curHasVolumeKeys = true;
+                } else if (line.startsWith("ABS (0003):")) {
+                    inKeySection = false;
+                    inAbsSection = true;
+                    if (line.contains("0035 ")) {
+                        Matcher m = maxPat.matcher(line);
+                        if (m.find()) {
+                            try { curMaxX = Integer.parseInt(m.group(1)); } catch (Throwable ignored) {}
+                        }
+                    } else if (line.contains("0036 ")) {
+                        Matcher m = maxPat.matcher(line);
+                        if (m.find()) {
+                            try { curMaxY = Integer.parseInt(m.group(1)); } catch (Throwable ignored) {}
+                        }
                     }
-                } else if (line.startsWith("0036 ")) {
-                    Matcher m = maxPat.matcher(line);
-                    if (m.find()) {
-                        try { curMaxY = Integer.parseInt(m.group(1)); } catch (Throwable ignored) {}
+                } else if (line.contains(" (00") && line.contains("):")) {
+                    inKeySection = false;
+                    inAbsSection = false;
+                } else if (inKeySection) {
+                    if (line.contains("0074")) curHasPowerKey = true;
+                    if (line.contains("0072") || line.contains("0073")) curHasVolumeKeys = true;
+                } else if (inAbsSection) {
+                    if (line.startsWith("0035 ")) {
+                        Matcher m = maxPat.matcher(line);
+                        if (m.find()) {
+                            try { curMaxX = Integer.parseInt(m.group(1)); } catch (Throwable ignored) {}
+                        }
+                    } else if (line.startsWith("0036 ")) {
+                        Matcher m = maxPat.matcher(line);
+                        if (m.find()) {
+                            try { curMaxY = Integer.parseInt(m.group(1)); } catch (Throwable ignored) {}
+                        }
                     }
-                } else if (line.startsWith("KEY (0001):") && line.contains("0074")) {
-                    curHasPowerKey = true;
                 }
             }
             if (curPath != null) {
                 if (isPhysicalTouchscreenName(curName)) {
                     foundTouch.add(new TouchDeviceSpec(curPath, curName, curMaxX, curMaxY));
                 } else if (curHasPowerKey && isPhysicalPowerKeyName(curName)) {
-                    foundPowerKeys.add(curPath);
+                    if (!curHasVolumeKeys) {
+                        foundDedicatedPowerKeys.add(curPath);
+                    } else {
+                        foundFallbackPowerKeys.add(curPath);
+                    }
                 }
             }
         } catch (Throwable t) {
             logAction("INPUT_ERR", "discoverPhysicalTouchDevices failed: " + t);
         }
+        // Only grab dedicated power-key devices (avoid swallowing Volume Up/Down on shared gpio_keys)
+        List<String> foundPowerKeys = !foundDedicatedPowerKeys.isEmpty() ? foundDedicatedPowerKeys : foundFallbackPowerKeys;
         synchronized (sTouchGrabLock) {
             sPhysicalTouchDevices.clear();
             sPhysicalTouchDevices.addAll(foundTouch);
@@ -539,33 +735,46 @@ public final class Fold8DeXDaemon {
     }
 
     private static String triggerDisconnectWifiDisplay() {
-        return runShell("service call display " + sTxDisconnectWifiDisplay);
+        return runExec(5000, "service", "call", "display", String.valueOf(sTxDisconnectWifiDisplay));
     }
 
     private static String triggerConnectWifiDisplay(String phoneIP, String sinkName, int wfdModeInt) {
-        // Use dynamically resolved IDisplayManager$Stub transaction code (works reliably on One UI 6/7/8/9 over both Wi-Fi LAN and USB-C)
-        String binderCmd = "service call display " + sTxConnectWifiDisplayWithConfig
-                + " i32 1 s16 \"02:11:22:33:44:55\" s16 \""
-                + phoneIP + "\" s16 \"7236\" s16 \"" + sinkName + "\" i32 2 i32 0 i32 " + wfdModeInt + " i32 4 "
-                + "i32 1 s16 \"connection-type\" s16 \"2\" "
-                + "i32 1 s16 \"mode\" s16 \"" + wfdModeInt + "\" "
-                + "i32 1 s16 \"frequency\" s16 \"5180\" "
-                + "i32 1 s16 \"high_resolution_mode\" s16 \"true\" "
-                + "i32 0 i32 0 null";
-        return runShell(binderCmd);
+        if (!SamportCrypto.isValidIPv4(phoneIP)) {
+            return "ERR:BAD_IP";
+        }
+        // Invoke service call directly via exec argv array (ZERO /system/bin/sh -c interpolation!)
+        return runExec(6000,
+                "service", "call", "display", String.valueOf(sTxConnectWifiDisplayWithConfig),
+                "i32", "1",
+                "s16", "02:11:22:33:44:55",
+                "s16", phoneIP,
+                "s16", "7236",
+                "s16", sinkName,
+                "i32", "2", "i32", "0", "i32", String.valueOf(wfdModeInt), "i32", "4",
+                "i32", "1", "s16", "connection-type", "s16", "2",
+                "i32", "1", "s16", "mode", "s16", String.valueOf(wfdModeInt),
+                "i32", "1", "s16", "frequency", "s16", "5180",
+                "i32", "1", "s16", "high_resolution_mode", "s16", "true",
+                "i32", "0", "i32", "0", "null"
+        );
     }
 
     private static void startTcpServerThread() {
         Thread t = new Thread(() -> {
-            try (ServerSocket server = new ServerSocket(TCP_PORT, 16, InetAddress.getByName("0.0.0.0"))) {
-                while (true) {
-                    try {
-                        final Socket client = server.accept();
-                        new Thread(() -> handleTcpClient(client), "SamportTcpWorker").start();
-                    } catch (Throwable ignored) {}
+            while (true) {
+                try (ServerSocket server = new ServerSocket()) {
+                    server.setReuseAddress(true);
+                    server.bind(new InetSocketAddress("0.0.0.0", TCP_PORT), 32);
+                    while (!server.isClosed()) {
+                        try {
+                            final Socket client = server.accept();
+                            new Thread(() -> handleTcpClient(client), "SamportTcpWorker").start();
+                        } catch (Throwable ignored) {}
+                    }
+                } catch (Throwable e) {
+                    logAction("TCP_ERR", "TCP server bind/accept error (retrying in 500ms): " + e);
+                    try { Thread.sleep(500); } catch (InterruptedException ignored) {}
                 }
-            } catch (Throwable e) {
-                e.printStackTrace();
             }
         }, "SamportTcpServer");
         t.setDaemon(true);
@@ -577,14 +786,83 @@ public final class Fold8DeXDaemon {
              DataInputStream in = new DataInputStream(new BufferedInputStream(sock.getInputStream(), 65536));
              OutputStream out = new BufferedOutputStream(sock.getOutputStream())) {
             sock.setSoTimeout(30000);
+            boolean isLoopback = sock.getInetAddress() != null && sock.getInetAddress().isLoopbackAddress();
             byte[] magic = new byte[4];
             in.readFully(magic);
             String header = new String(magic, StandardCharsets.UTF_8);
 
+            List<byte[]> pairKeys = loadPairKeysIfChanged();
+            String authenticatedCmdLine = null;
+
+            if ("AUT2".equals(header)) {
+                if (pairKeys.isEmpty()) {
+                    out.write("ERR:NOT_PAIRED\n".getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    return;
+                }
+                long tsSec = in.readLong();
+                byte[] nonce = new byte[16];
+                in.readFully(nonce);
+                byte[] innerMagicBytes = new byte[4];
+                in.readFully(innerMagicBytes);
+                String innerHeader = new String(innerMagicBytes, StandardCharsets.UTF_8);
+
+                byte[] cmdBytes = null;
+                if ("CMD\n".equals(innerHeader)) {
+                    int cmdLen = in.readInt();
+                    if (cmdLen <= 0 || cmdLen > 262144) {
+                        out.write("ERR:BAD_CMD_LEN\n".getBytes(StandardCharsets.UTF_8));
+                        out.flush();
+                        return;
+                    }
+                    cmdBytes = new byte[cmdLen];
+                    in.readFully(cmdBytes);
+                }
+                byte[] recvHmac = new byte[32];
+                in.readFully(recvHmac);
+
+                byte[] matchedKey = null;
+                for (byte[] candidate : pairKeys) {
+                    byte[] expectedHmac = SamportCrypto.computeTcpAuthHmac(candidate, tsSec, nonce, innerMagicBytes, cmdBytes);
+                    if (SamportCrypto.constantTimeEquals(expectedHmac, recvHmac)) {
+                        matchedKey = candidate;
+                        break;
+                    }
+                }
+                if (matchedKey == null
+                        || !SamportCrypto.checkTimestampAndRecordNonce("tcp7240", tsSec, SamportCrypto.toHex(nonce))) {
+                    out.write("ERR:AUTH_FAILED\n".getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    return;
+                }
+
+                // Record active desktop key & IP on successful authenticated connection
+                if (!isLoopback && sock.getInetAddress() != null) {
+                    sPairedDesktopKey = matchedKey;
+                    String peerIP = sock.getInetAddress().getHostAddress();
+                    if (SamportCrypto.isValidIPv4(peerIP) && !peerIP.equals(sPairedDesktopIP)) {
+                        sPairedDesktopIP = peerIP;
+                        savePersistedRemoteConfig();
+                    }
+                } else if ("SCRT".equals(innerHeader) || "SICO".equals(innerHeader)) {
+                    cleanupStagedApkKeyIfPresent();
+                }
+                header = innerHeader;
+                if (cmdBytes != null) {
+                    authenticatedCmdLine = new String(cmdBytes, StandardCharsets.UTF_8).trim();
+                }
+            } else {
+                // Reject ALL unauthenticated LAN connections. Only permit pre-pair loopback SCRT/SICO from local APK.
+                if (!isLoopback || !pairKeys.isEmpty() || (!"SCRT".equals(header) && !"SICO".equals(header))) {
+                    out.write("ERR:AUTH_REQUIRED\n".getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    return;
+                }
+            }
+
             if ("CMD\n".equals(header)) {
-                BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
-                String cmd = br.readLine();
-                String reply = (cmd != null) ? handleCommand(cmd.trim()) : "ERR:EMPTY";
+                String cmd = authenticatedCmdLine;
+                String reply = (cmd != null) ? handleCommand(cmd) : "ERR:EMPTY";
                 out.write((reply + "\n").getBytes(StandardCharsets.UTF_8));
                 out.flush();
                 return;
@@ -653,13 +931,21 @@ public final class Fold8DeXDaemon {
                 byte[] imgBytes = new byte[imgLen];
                 in.readFully(imgBytes);
                 String savedPath = saveAndPasteClipboardImageOnPhone(imgBytes);
-                out.write(("OK:" + savedPath + "\n").getBytes(StandardCharsets.UTF_8));
+                if (savedPath == null || savedPath.isEmpty()) {
+                    out.write("ERR:SAVE_FAILED\n".getBytes(StandardCharsets.UTF_8));
+                } else {
+                    out.write(("OK:" + savedPath + "\n").getBytes(StandardCharsets.UTF_8));
+                }
                 out.flush();
                 return;
             }
 
             if ("SCRT".equals(header)) {
-                // Pre-rendered phone-only Mirror Curtain PNG from DeXBridgeService (real S-ribbon logo + real fonts)
+                if (!isLoopback) {
+                    out.write("ERR:LOOPBACK_ONLY\n".getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    return;
+                }
                 int cw = in.readInt();
                 int ch = in.readInt();
                 int pngLen = in.readInt();
@@ -669,14 +955,18 @@ public final class Fold8DeXDaemon {
                 sCurtainPngCache.put(cw + "x" + ch, pngBytes);
                 out.write("OK:CURTAIN\n".getBytes(StandardCharsets.UTF_8));
                 out.flush();
-                if (sMirrorCurtainActive) {
-                    blitCurtainPngIfActive(cw, ch, pngBytes);
-                }
+                logAction("CURTAIN", "Cached SCRT PNG (" + cw + "x" + ch + ", " + pngBytes.length + " bytes)");
+                // Always attempt blit if curtain SurfaceControl exists (fixes race before sMirrorCurtainActive=true)
+                blitCurtainPngIfActive(cw, ch, pngBytes);
                 return;
             }
 
             if ("SICO".equals(header)) {
-                // Store cached Android App Icon PNG from SamportNotificationService
+                if (!isLoopback) {
+                    out.write("ERR:LOOPBACK_ONLY\n".getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    return;
+                }
                 int pkgLen = in.readInt();
                 if (pkgLen <= 0 || pkgLen > 512) return;
                 byte[] pkgBytes = new byte[pkgLen];
@@ -731,13 +1021,10 @@ public final class Fold8DeXDaemon {
                 byte[] nameBytes = new byte[nameLen];
                 in.readFully(nameBytes);
                 String rawName = new String(nameBytes, StandardCharsets.UTF_8).trim();
-                String safeName = new File(rawName).getName();
-                if (safeName.isEmpty()) {
-                    safeName = "Samport_File_" + System.currentTimeMillis();
-                }
+                String safeName = sanitizeDownloadFileName(rawName);
 
                 long fileSize = in.readLong();
-                if (fileSize < 0) {
+                if (fileSize < 0 || fileSize > 8L * 1024L * 1024L * 1024L) {
                     out.write("ERR:BAD_FILE_SIZE\n".getBytes(StandardCharsets.UTF_8));
                     out.flush();
                     return;
@@ -747,10 +1034,10 @@ public final class Fold8DeXDaemon {
                 if (!downloadDir.exists()) {
                     downloadDir.mkdirs();
                 }
-                File destFile = new File(downloadDir, safeName);
-                try (FileOutputStream fos = new FileOutputStream(destFile)) {
+                File tmpFile = new File(downloadDir, ".samport_part_" + System.currentTimeMillis() + "_" + SamportCrypto.toHex(SamportCrypto.randomBytes(4)));
+                long remaining = fileSize;
+                try (FileOutputStream fos = new FileOutputStream(tmpFile)) {
                     byte[] buf = new byte[65536];
-                    long remaining = fileSize;
                     while (remaining > 0) {
                         int toRead = (int) Math.min(buf.length, remaining);
                         int r = in.read(buf, 0, toRead);
@@ -759,11 +1046,32 @@ public final class Fold8DeXDaemon {
                         remaining -= r;
                     }
                     fos.flush();
+                } catch (Throwable writeErr) {
+                    try { tmpFile.delete(); } catch (Throwable ignored) {}
+                    out.write("ERR:WRITE_FAILED\n".getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    return;
+                }
+
+                if (remaining != 0) {
+                    try { tmpFile.delete(); } catch (Throwable ignored) {}
+                    out.write("ERR:INCOMPLETE\n".getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    return;
+                }
+
+                File destFile = allocateUniqueFile(downloadDir, safeName);
+                if (!tmpFile.renameTo(destFile)) {
+                    try { tmpFile.delete(); } catch (Throwable ignored) {}
+                    out.write("ERR:RENAME_FAILED\n".getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    return;
                 }
 
                 final String scanPath = destFile.getAbsolutePath();
+                final String scanUri = android.net.Uri.fromFile(destFile).toString();
                 new Thread(() -> {
-                    runShell("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d \"file://" + scanPath + "\" >/dev/null 2>&1");
+                    runExec(5000, "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", scanUri);
                 }).start();
 
                 String ok = "OK:" + scanPath + "\n";
@@ -775,7 +1083,42 @@ public final class Fold8DeXDaemon {
         }
     }
 
-    private static synchronized String handleCommand(String cmd) {
+    private static String sanitizeDownloadFileName(String rawName) {
+        if (rawName == null) return "Samport_File_" + System.currentTimeMillis();
+        String base = rawName.replace('\\', '/');
+        int slash = base.lastIndexOf('/');
+        if (slash >= 0) base = base.substring(slash + 1);
+        base = base.replaceAll("[\\x00-\\x1F\\x7F\"'`$;|&<>?*:/\\\\]", "_").trim();
+        while (base.startsWith(".")) {
+            base = base.substring(1).trim();
+        }
+        if (base.isEmpty() || ".".equals(base) || "..".equals(base)) {
+            return "Samport_File_" + System.currentTimeMillis();
+        }
+        if (base.length() > 180) {
+            base = base.substring(0, 180);
+        }
+        return base;
+    }
+
+    private static File allocateUniqueFile(File dir, String name) {
+        File candidate = new File(dir, name);
+        if (!candidate.exists()) return candidate;
+        String stem = name;
+        String ext = "";
+        int dot = name.lastIndexOf('.');
+        if (dot > 0 && dot < name.length() - 1) {
+            stem = name.substring(0, dot);
+            ext = name.substring(dot);
+        }
+        for (int i = 1; i < 1000; i++) {
+            File alt = new File(dir, stem + " (" + i + ")" + ext);
+            if (!alt.exists()) return alt;
+        }
+        return new File(dir, stem + "_" + System.currentTimeMillis() + ext);
+    }
+
+    private static String handleCommand(String cmd) {
         if ("PING".equals(cmd)) {
             return "PONG";
         }
@@ -817,11 +1160,12 @@ public final class Fold8DeXDaemon {
         }
         if ("WAKE_PHONE".equals(cmd)) {
             logAction("POWER", "Desktop requested WAKE_PHONE -> releasing curtain/grab & waking Android screen");
-            deactivateMirrorCurtainAndGrab();
+            deactivateMirrorCurtainAndGrab(true);
             wakeDeviceUp();
             return "OK:WOKEN";
         }
         if (cmd.startsWith("START_WFD_DEX:")) {
+            synchronized (sSessionLock) {
             String arg = cmd.substring("START_WFD_DEX:".length()).trim();
             if (arg.isEmpty()) {
                 return "ERR:EMPTY_IP";
@@ -841,6 +1185,10 @@ public final class Fold8DeXDaemon {
             if (startParts.length >= 1) {
                 phoneIP = startParts[0].trim();
                 isWifiTransport = !"127.0.0.1".equals(phoneIP);
+            }
+            if (!SamportCrypto.isValidIPv4(phoneIP)) {
+                logAction("CONNECT", "Rejected START_WFD_DEX: invalid IP " + phoneIP);
+                return "ERR:BAD_IP";
             }
             for (int i = 2; i < startParts.length; i++) {
                 String tok = startParts[i].trim().toUpperCase();
@@ -868,10 +1216,11 @@ public final class Fold8DeXDaemon {
             logAction("CONNECT", "Starting " + ("0".equals(wfdMode) ? "Mirror" : "DeX")
                     + " (" + reqWidth + "x" + reqHeight + ", " + (isWifiTransport ? "Wi-Fi " + phoneIP : "USB") + ")");
 
-            // Preserve user's original settings once before Samport modifies them (restored on STOP_WFD_DEX)
+            // Preserve user's original settings once (persisted to disk) before modifying them
             saveOriginalUserSettingsIfNeeded();
-            // Route IME policy so typing on Mac never pops up the soft keyboard on the phone.
-            runShell("settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0");
+            runExec(3000, "settings", "put", "global", "touch_keyboard", "1");
+            runExec(3000, "settings", "put", "global", "keyboard_dex", "1");
+            runExec(3000, "settings", "put", "secure", "show_ime_with_hard_keyboard", "0");
             saveOriginalMusicVolumeIfNeeded();
             int reqFps = (reqWidth >= 3840) ? 30 : 60;
             writeHighQualityWfdConfig(reqWidth, reqHeight, reqFps, isWifiTransport);
@@ -882,29 +1231,25 @@ public final class Fold8DeXDaemon {
             int wfdModeInt = "0".equals(wfdMode) ? 0 : 2;
             sActiveWfdMode = wfdModeInt;
             if (wfdModeInt == 0) {
-                // Phone Mirror mode:
-                // Let Android OS handle Lockscreen / Fingerprint / Passcode natively (NEVER wm dismiss-keyguard!).
-                // Continuous lifecycle watcher manages curtain + EVIOCGRAB whenever awake & unlocked,
-                // and immediately releases BOTH whenever Android sleeps/dozes/locks (e.g. idle or Device Admin timeout).
                 if (sIsFoldableDevice == 1) {
                     if ("INNER".equals(foldScreenMode)) {
                         sDeviceStateOverridden = true;
-                        runShell("cmd device_state state 3 >/dev/null 2>&1");
+                        runExec(3000, "cmd", "device_state", "state", "3");
                         try { Thread.sleep(250); } catch (InterruptedException ignored) {}
                     } else if ("OUTER".equals(foldScreenMode)) {
                         sDeviceStateOverridden = true;
-                        runShell("cmd device_state state 0 >/dev/null 2>&1");
+                        runExec(3000, "cmd", "device_state", "state", "0");
                         try { Thread.sleep(250); } catch (InterruptedException ignored) {}
                     }
                 }
-                // Wake screen so Android OS Lockscreen (fingerprint / passcode) is immediately visible if locked
                 wakeDeviceUp();
-                runShell("settings put global stay_on_while_plugged_in 7; svc power stayon true >/dev/null 2>&1");
+                runExec(3000, "settings", "put", "global", "stay_on_while_plugged_in", "7");
+                runExec(3000, "svc", "power", "stayon", "true");
                 try { Thread.sleep(150); } catch (InterruptedException ignored) {}
                 boolean lockedNow = isAndroidKeyguardLocked();
                 boolean awakeNow = isDeviceInteractive();
                 if (lockedNow || !awakeNow) {
-                    deactivateMirrorCurtainAndGrab();
+                    deactivateMirrorCurtainAndGrab(false);
                     logAction("AUTH", "Phone locked/sleeping by Android OS (locked=" + lockedNow + ", awake=" + awakeNow
                             + ") -> waiting for native OS wake/unlock before showing curtain");
                 } else {
@@ -913,17 +1258,19 @@ public final class Fold8DeXDaemon {
                 }
                 startMirrorLifecycleWatcher(gen);
             } else {
-                restorePhoneBrightnessIfNeeded();
+                // DeX mode: only clear any leftover Mirror curtain without clobbering stayon settings
+                deactivateMirrorCurtainAndGrab(false);
+                startWfdDisconnectWatchdog(gen);
             }
-            runShell("settings put global wifi_display_on 1");
+            runExec(3000, "settings", "put", "global", "wifi_display_on", "1");
             try { Thread.sleep(200); } catch (InterruptedException ignored) {}
             String sinkName = (wfdModeInt == 0) ? "Samport Mirror" : "Samport DeX";
             String res = triggerConnectWifiDisplay(phoneIP, sinkName, wfdModeInt);
-            // Turn off wireless debugging notification if it was temporarily turned on for bootstrap
-            runShell("settings put global adb_wifi_enabled 0");
+            runExec(3000, "settings", "put", "global", "adb_wifi_enabled", "0");
             scheduleWfdAudioUnmute(wfdModeInt == 0, gen);
             logAction("SESSION", "WFD started (gen=" + gen + ", mode=" + (wfdModeInt == 0 ? "Mirror" : "DeX") + ", result=" + res + ")");
             return "OK:STARTED:" + wfdMode + ":" + res;
+            }
         }
         if ("STOP_WFD_DEX".equals(cmd)) {
             return stopWfdSessionInternal(-1L, "CMD_STOP");
@@ -933,45 +1280,55 @@ public final class Fold8DeXDaemon {
             return "OK:AUDIO_UNMUTED";
         }
         if (cmd.startsWith("SET_FOLD_SCREEN:")) {
+            synchronized (sSessionLock) {
             String target = cmd.substring("SET_FOLD_SCREEN:".length()).trim().toUpperCase();
             if ("INNER".equals(target) || "3".equals(target)) {
                 sDeviceStateOverridden = true;
-                runShell("cmd device_state state 3 >/dev/null 2>&1; input keyevent 224 >/dev/null 2>&1");
+                runExec(3000, "cmd", "device_state", "state", "3");
+                runExec(2000, "input", "keyevent", "224");
                 try { Thread.sleep(380); } catch (InterruptedException ignored) {}
                 if (sActiveWfdMode == 0 && isDeviceInteractive() && !isAndroidKeyguardLocked()) {
                     activateMirrorCurtainAndGrab(sWfdSessionGeneration);
                 }
-                runShell("am broadcast -a com.samsung.intent.action.ROTATION_CHANGED >/dev/null 2>&1");
+                runExec(3000, "am", "broadcast", "-a", "com.samsung.intent.action.ROTATION_CHANGED");
             } else if ("OUTER".equals(target) || "0".equals(target)) {
                 sDeviceStateOverridden = true;
-                runShell("cmd device_state state 0 >/dev/null 2>&1; input keyevent 224 >/dev/null 2>&1");
+                runExec(3000, "cmd", "device_state", "state", "0");
+                runExec(2000, "input", "keyevent", "224");
                 try { Thread.sleep(380); } catch (InterruptedException ignored) {}
                 if (sActiveWfdMode == 0 && isDeviceInteractive() && !isAndroidKeyguardLocked()) {
                     activateMirrorCurtainAndGrab(sWfdSessionGeneration);
                 }
-                runShell("am broadcast -a com.samsung.intent.action.ROTATION_CHANGED >/dev/null 2>&1");
+                runExec(3000, "am", "broadcast", "-a", "com.samsung.intent.action.ROTATION_CHANGED");
             } else {
                 sDeviceStateOverridden = false;
-                runShell("cmd device_state state reset >/dev/null 2>&1; input keyevent 224 >/dev/null 2>&1");
+                runExec(3000, "cmd", "device_state", "state", "reset");
+                runExec(2000, "input", "keyevent", "224");
                 try { Thread.sleep(380); } catch (InterruptedException ignored) {}
                 if (sActiveWfdMode == 0 && isDeviceInteractive() && !isAndroidKeyguardLocked()) {
                     activateMirrorCurtainAndGrab(sWfdSessionGeneration);
                 }
-                runShell("am broadcast -a com.samsung.intent.action.ROTATION_CHANGED >/dev/null 2>&1");
+                runExec(3000, "am", "broadcast", "-a", "com.samsung.intent.action.ROTATION_CHANGED");
             }
             ensureWfdAudioRoutedAndUnmuted();
             return "DISPLAY_SIZE:" + getPrimaryDisplaySizeString();
+            }
         }
         if ("GET_PHONE_DISPLAY_SIZE".equals(cmd)) {
             return "DISPLAY_SIZE:" + getPrimaryDisplaySizeString();
         }
         if ("DIM_PHONE_SCREEN".equals(cmd)) {
-            saveAndDimPhoneBrightness();
+            if (sActiveWfdMode == 0) {
+                saveAndDimPhoneBrightness();
+            }
             return "OK:DIMMED";
         }
         if ("RESTORE_PHONE_SCREEN".equals(cmd)) {
-            sWfdSessionGeneration++;
-            restorePhoneBrightnessIfNeeded();
+            synchronized (sSessionLock) {
+                sWfdSessionGeneration++;
+                sActiveWfdMode = -1;
+                restorePhoneBrightnessIfNeeded();
+            }
             return "OK:RESTORED";
         }
         if ("STATUS".equals(cmd)) {
@@ -1082,25 +1439,40 @@ public final class Fold8DeXDaemon {
             if (colon < 0) return "ERR:BAD_FORMAT";
             int delCount = 0;
             try {
-                delCount = Integer.parseInt(rest.substring(0, colon).trim());
+                delCount = Math.max(0, Math.min(256, Integer.parseInt(rest.substring(0, colon).trim())));
             } catch (Throwable ignored) {}
-            String b64 = rest.substring(colon + 1).trim();
-            String text = decodeBase64Utf8(b64);
-            int dexId = getDeXDisplayId();
-            for (int i = 0; i < delCount; i++) {
-                sendKeyTapOnDisplay(dexId, 67, 0); // KEYCODE_DEL = 67
-            }
-            if (!text.isEmpty()) {
-                final String prevClip = getClipboardText();
-                setClipboardText(text);
-                sendKeyTapOnDisplay(dexId, 279, 0); // KEYCODE_PASTE = 279
-                if (prevClip != null && !prevClip.isEmpty() && !prevClip.equals(text)) {
-                    new Thread(() -> {
-                        try { Thread.sleep(45); } catch (InterruptedException ignored) {}
-                        setClipboardText(prevClip);
-                    }).start();
-                }
-            }
+            final int finalDel = delCount;
+            final String text = decodeBase64Utf8(rest.substring(colon + 1).trim());
+            // Serialize COMMIT_TEXT strictly FIFO and debounce clipboard restoration per typing burst
+            // so rapid Telex/VNI typing never pastes the user's previous clipboard or clobbers it.
+            try {
+                sCommitTextExecutor.submit(() -> {
+                    int dexId = getDeXDisplayId();
+                    for (int i = 0; i < finalDel; i++) {
+                        sendKeyTapOnDisplay(dexId, 67, 0); // KEYCODE_DEL = 67
+                    }
+                    if (!text.isEmpty()) {
+                        if (sClipRestoreFuture != null) {
+                            sClipRestoreFuture.cancel(false);
+                            sClipRestoreFuture = null;
+                        }
+                        if (sSavedBurstClipboard == null) {
+                            sSavedBurstClipboard = getClipboardText();
+                        }
+                        setClipboardText(text);
+                        sendKeyTapOnDisplay(dexId, 279, 0); // KEYCODE_PASTE = 279
+                        sClipRestoreFuture = sClipRestoreScheduler.schedule(() -> {
+                            sCommitTextExecutor.execute(() -> {
+                                String orig = sSavedBurstClipboard;
+                                sSavedBurstClipboard = null;
+                                if (orig != null && !orig.isEmpty()) {
+                                    setClipboardText(orig);
+                                }
+                            });
+                        }, 350, TimeUnit.MILLISECONDS);
+                    }
+                }).get(2, TimeUnit.SECONDS);
+            } catch (Throwable ignored) {}
             return "OK:COMMITTED";
         }
         if ("GET_CONTINUITY_STATE".equals(cmd)) {
@@ -1109,40 +1481,62 @@ public final class Fold8DeXDaemon {
             String notif;
             String handoff;
             synchronized (sQueueLock) {
-                notif = sPendingNotifPayload;
-                sPendingNotifPayload = "";
-                handoff = sPendingHandoffUrlB64;
-                sPendingHandoffUrlB64 = "";
+                notif = sPendingNotifQueue.isEmpty() ? "" : sPendingNotifQueue.pollFirst();
+                handoff = sPendingHandoffQueue.isEmpty() ? "" : sPendingHandoffQueue.pollFirst();
             }
+            int[] panel = getCurrentPanelDimensions();
             return "STATE:" + sBatteryPct + ":" + sIsCharging + ":" + sDndActive + ":" + sHotspotActive
                     + ":" + sCallState + ":" + encodeBase64Utf8(sCallerNumber)
                     + ":" + encodeBase64Utf8(sMediaTitle) + ":" + encodeBase64Utf8(sMediaArtist)
                     + ":" + sMediaPlaying
-                    + ":" + encodeBase64Utf8(notif)
+                    + ":" + encodeBase64Utf8(notif != null ? notif : "")
                     + ":" + (handoff != null ? handoff : "")
                     + ":" + encodeBase64Utf8(sDeviceName)
                     + ":" + sIsFoldableDevice
                     + ":" + sRemoteReady
-                    + ":" + sPreferredWfdMode;
+                    + ":" + sPreferredWfdMode
+                    + ":" + panel[0] + "x" + panel[1];
         }
         if ("GET_DEVICE_INFO".equals(cmd)) {
             return "DEVICE_INFO:" + encodeBase64Utf8(sDeviceName) + ":" + sIsFoldableDevice;
         }
         if (cmd.startsWith("PUSH_NOTIF:")) {
             String payload = cmd.substring("PUSH_NOTIF:".length()).trim();
+            boolean needIcon = false;
             if (!payload.isEmpty()) {
                 synchronized (sQueueLock) {
-                    sPendingNotifPayload = payload;
+                    while (sPendingNotifQueue.size() >= MAX_PENDING_QUEUE) {
+                        sPendingNotifQueue.pollFirst();
+                    }
+                    sPendingNotifQueue.offerLast(payload);
                 }
+                // Check if app icon is cached (if daemon restarted/evicted, ask APK to re-upload)
+                String[] parts = payload.split(":");
+                if (parts.length >= 5) {
+                    String pkg = decodeBase64Utf8(parts[4]).trim();
+                    if (!pkg.isEmpty() && !sAppIconCache.containsKey(pkg)) {
+                        needIcon = true;
+                    }
+                }
+                // Push AES-256-GCM encrypted unicast directly to paired computer (NEVER plaintext broadcast!)
+                sendEncryptedPushToPairedDesktop("FOLD8_NOTIF:" + payload);
             }
-            return "OK:NOTIF_QUEUED";
+            return needIcon ? "OK:NOTIF_QUEUED:NEED_ICON" : "OK:NOTIF_QUEUED";
         }
         if (cmd.startsWith("PUSH_HANDOFF_URL:")) {
             String b64Url = cmd.substring("PUSH_HANDOFF_URL:".length()).trim();
             if (!b64Url.isEmpty()) {
-                synchronized (sQueueLock) {
-                    sPendingHandoffUrlB64 = b64Url;
+                String decodedUrl = decodeBase64Utf8(b64Url).trim();
+                if (!SamportCrypto.isValidHttpUrl(decodedUrl)) {
+                    return "ERR:BAD_URL";
                 }
+                synchronized (sQueueLock) {
+                    while (sPendingHandoffQueue.size() >= MAX_PENDING_QUEUE) {
+                        sPendingHandoffQueue.pollFirst();
+                    }
+                    sPendingHandoffQueue.offerLast(b64Url);
+                }
+                sendEncryptedPushToPairedDesktop("FOLD8_HANDOFF_URL:" + b64Url);
             }
             return "OK:HANDOFF_QUEUED";
         }
@@ -1184,12 +1578,13 @@ public final class Fold8DeXDaemon {
             String b64 = cmd.substring("OPEN_URL:".length()).trim();
             String url = decodeBase64Utf8(b64).trim();
             if (!url.isEmpty()) {
-                if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                    url = "https://" + url;
+                if (!SamportCrypto.isValidHttpUrl(url)) {
+                    return "ERR:BAD_URL";
                 }
-                final String safeUrl = url.replace("\"", "");
+                final String validatedUrl = url;
                 new Thread(() -> {
-                    runShell("input keyevent 224; am start -a android.intent.action.VIEW -d \"" + safeUrl + "\" >/dev/null 2>&1");
+                    runExec(2000, "input", "keyevent", "224");
+                    runExec(5000, "am", "start", "-a", "android.intent.action.VIEW", "-d", validatedUrl);
                 }).start();
                 return "OK:OPENED_URL";
             }
@@ -1205,7 +1600,8 @@ public final class Fold8DeXDaemon {
             if (!pkg.isEmpty() && pkg.matches("^[a-zA-Z0-9._]+$")) {
                 final String safePkg = pkg;
                 new Thread(() -> {
-                    runShell("input keyevent 224; monkey -p " + safePkg + " -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1");
+                    runExec(2000, "input", "keyevent", "224");
+                    runExec(5000, "monkey", "-p", safePkg, "-c", "android.intent.category.LAUNCHER", "1");
                 }).start();
                 return "OK:OPENED_APP";
             }
@@ -1259,7 +1655,17 @@ public final class Fold8DeXDaemon {
         try {
             if (sGetPhysicalDisplayIdsMethod != null && sGetPhysicalDisplayTokenMethod != null && sSetDisplayPowerModeMethod != null) {
                 long[] ids = (long[]) sGetPhysicalDisplayIdsMethod.invoke(null);
-                if (ids != null) {
+                if (ids != null && ids.length > 0) {
+                    if (powerMode == 2 && sIsFoldableDevice == 1 && ids.length >= 2) {
+                        // On foldables, only power ON the currently active panel (avoid lighting the folded-shut panel)
+                        int activeTsp = resolveActivePhysicalTspDevId(); // 2 = Cover (often index 1), 1 = Inner (index 0)
+                        int targetIdx = (activeTsp == 2 && ids.length > 1) ? 1 : 0;
+                        IBinder token = (IBinder) sGetPhysicalDisplayTokenMethod.invoke(null, ids[targetIdx]);
+                        if (token != null) {
+                            sSetDisplayPowerModeMethod.invoke(null, token, powerMode);
+                        }
+                        return;
+                    }
                     for (long id : ids) {
                         IBinder token = (IBinder) sGetPhysicalDisplayTokenMethod.invoke(null, id);
                         if (token != null) {
@@ -1365,14 +1771,59 @@ public final class Fold8DeXDaemon {
         } catch (Throwable ignored) {}
     }
 
+    private static void restoreOrphanedUserSettingsOnStartup() {
+        File f = new File(ORIG_SETTINGS_FILE);
+        if (!f.exists() || !f.canRead()) return;
+        try (BufferedReader br = new BufferedReader(new FileReader(f))) {
+            int ime = 1;
+            int stay = 0;
+            String line;
+            while ((line = br.readLine()) != null) {
+                line = line.trim();
+                if (line.startsWith("show_ime=")) {
+                    ime = parseSettingInt(line.substring("show_ime=".length()), 1);
+                } else if (line.startsWith("stay_on=")) {
+                    stay = parseSettingInt(line.substring("stay_on=".length()), 0);
+                }
+            }
+            runExec(3000, "settings", "put", "secure", "show_ime_with_hard_keyboard", String.valueOf(ime));
+            runExec(3000, "settings", "put", "global", "stay_on_while_plugged_in", String.valueOf(stay));
+            runExec(3000, "svc", "power", "stayon", "false");
+            runExec(3000, "settings", "put", "global", "adb_wifi_enabled", "0");
+            logAction("SETTINGS", "Recovered orphaned user settings from crash/reboot: ime=" + ime + ", stay=" + stay);
+        } catch (Throwable ignored) {}
+        try { f.delete(); } catch (Throwable ignored) {}
+    }
+
     private static void saveOriginalUserSettingsIfNeeded() {
         if (sOriginalSettingsSaved) return;
         try {
-            String ime = runShell("settings get secure show_ime_with_hard_keyboard").trim();
-            String stay = runShell("settings get global stay_on_while_plugged_in").trim();
+            File f = new File(ORIG_SETTINGS_FILE);
+            if (f.exists() && f.canRead()) {
+                try (BufferedReader br = new BufferedReader(new FileReader(f))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        line = line.trim();
+                        if (line.startsWith("show_ime=")) {
+                            sOrigShowImeWithHardKeyboard = parseSettingInt(line.substring("show_ime=".length()), 1);
+                        } else if (line.startsWith("stay_on=")) {
+                            sOrigStayOnWhilePluggedIn = parseSettingInt(line.substring("stay_on=".length()), 0);
+                        }
+                    }
+                }
+                sOriginalSettingsSaved = true;
+                return;
+            }
+            String ime = runExec(3000, "settings", "get", "secure", "show_ime_with_hard_keyboard").trim();
+            String stay = runExec(3000, "settings", "get", "global", "stay_on_while_plugged_in").trim();
             sOrigShowImeWithHardKeyboard = parseSettingInt(ime, 1);
             sOrigStayOnWhilePluggedIn = parseSettingInt(stay, 0);
             sOriginalSettingsSaved = true;
+            try (FileOutputStream fos = new FileOutputStream(f)) {
+                String data = "show_ime=" + sOrigShowImeWithHardKeyboard + "\nstay_on=" + sOrigStayOnWhilePluggedIn + "\n";
+                fos.write(data.getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+            }
             logAction("SETTINGS", "Saved user defaults: show_ime_with_hard_keyboard=" + sOrigShowImeWithHardKeyboard
                     + ", stay_on_while_plugged_in=" + sOrigStayOnWhilePluggedIn);
         } catch (Throwable t) {
@@ -1385,12 +1836,13 @@ public final class Fold8DeXDaemon {
         try {
             int ime = (sOrigShowImeWithHardKeyboard >= 0) ? sOrigShowImeWithHardKeyboard : 1;
             int stay = (sOrigStayOnWhilePluggedIn >= 0) ? sOrigStayOnWhilePluggedIn : 0;
-            runShell("settings put secure show_ime_with_hard_keyboard " + ime
-                    + "; settings put global stay_on_while_plugged_in " + stay
-                    + "; settings put global adb_wifi_enabled 0");
+            runExec(3000, "settings", "put", "secure", "show_ime_with_hard_keyboard", String.valueOf(ime));
+            runExec(3000, "settings", "put", "global", "stay_on_while_plugged_in", String.valueOf(stay));
+            runExec(3000, "settings", "put", "global", "adb_wifi_enabled", "0");
             logAction("SETTINGS", "Restored user defaults: show_ime_with_hard_keyboard=" + ime
                     + ", stay_on_while_plugged_in=" + stay);
         } catch (Throwable ignored) {}
+        try { new File(ORIG_SETTINGS_FILE).delete(); } catch (Throwable ignored) {}
         sOriginalSettingsSaved = false;
         sOrigShowImeWithHardKeyboard = -1;
         sOrigStayOnWhilePluggedIn = -1;
@@ -1401,27 +1853,27 @@ public final class Fold8DeXDaemon {
         try { return Integer.parseInt(s.trim()); } catch (Throwable e) { return fallback; }
     }
 
-    private static synchronized String stopWfdSessionInternal(long onlyIfGen, String reason) {
-        if (onlyIfGen >= 0L && sWfdSessionGeneration != onlyIfGen) {
-            logAction("SESSION", "Ignored stale stop (" + reason + ", gen=" + onlyIfGen + ", cur=" + sWfdSessionGeneration + ")");
-            return "OK:STALE_IGNORED";
+    private static String stopWfdSessionInternal(long onlyIfGen, String reason) {
+        synchronized (sSessionLock) {
+            synchronized (sMirrorStateLock) {
+                if (onlyIfGen >= 0L && sWfdSessionGeneration != onlyIfGen) {
+                    logAction("SESSION", "Ignored stale stop (" + reason + ", gen=" + onlyIfGen + ", cur=" + sWfdSessionGeneration + ")");
+                    return "OK:STALE_IGNORED";
+                }
+                sWfdSessionGeneration++;
+                sActiveWfdMode = -1;
+            }
+            logAction("SESSION", "Stopping WFD session (" + reason + ") & restoring phone screen/curtain");
+            String res = triggerDisconnectWifiDisplay();
+            clearHighQualityWfdConfig();
+            restorePhoneBrightnessIfNeeded();
+            restoreOriginalMusicVolumeIfNeeded();
+            restoreOriginalUserSettingsIfNeeded();
+            return "OK:STOPPED:" + res;
         }
-        sWfdSessionGeneration++;
-        sActiveWfdMode = -1;
-        logAction("SESSION", "Stopping WFD session (" + reason + ") & restoring phone screen/curtain");
-        String res = triggerDisconnectWifiDisplay();
-        clearHighQualityWfdConfig();
-        restorePhoneBrightnessIfNeeded();
-        restoreOriginalMusicVolumeIfNeeded();
-        restoreOriginalUserSettingsIfNeeded();
-        return "OK:STOPPED:" + res;
     }
 
     private static void setStatusBarRestricted(boolean restricted) {
-        // Intentionally clear any prior StatusBarManager.disable flags and NEVER disable Home/Recents/Expand
-        // globally on Display 0, because IStatusBarService.disable() does not distinguish physical touch from
-        // remote UIBC input and would block Home/Recents/Notification Shade from PC in Mirror mode.
-        // Physical phone edge/bar swipes are already isolated cleanly by EVIOCGRAB on physical touchscreens.
         if (sStatusBarService == null || sStatusBarDisableMethod == null) return;
         if (!restricted && sStatusBarDisabled) {
             try {
@@ -1433,26 +1885,44 @@ public final class Fold8DeXDaemon {
     }
 
     private static void activateMirrorCurtainAndGrab(long expectedGen) {
-        try {
-            sPhysicalOledToggledOff = false;
-            setPhysicalScreensPowerMode(2);
-            setPhysicalTouchscreensEnabled(true);
-            showSurfaceControlMirrorCurtain();
-            startPhysicalTouchGrab(expectedGen);
-        } catch (Throwable t) {
-            logAction("CURTAIN_ERR", "activateMirrorCurtainAndGrab failed: " + t);
+        synchronized (sMirrorStateLock) {
+            if (sWfdSessionGeneration != expectedGen || sActiveWfdMode != 0) {
+                return;
+            }
+            try {
+                boolean wasOledOff = sPhysicalOledToggledOff;
+                sPhysicalOledToggledOff = false;
+                if (wasOledOff && isDeviceInteractive()) {
+                    setPhysicalScreensPowerMode(2);
+                }
+                if (sPhysicalTouchDisabled) {
+                    setPhysicalTouchscreensEnabled(true);
+                }
+                showSurfaceControlMirrorCurtain();
+                startPhysicalTouchGrab(expectedGen);
+            } catch (Throwable t) {
+                logAction("CURTAIN_ERR", "activateMirrorCurtainAndGrab failed: " + t);
+            }
         }
     }
 
-    private static void deactivateMirrorCurtainAndGrab() {
-        try {
-            stopPhysicalTouchGrab();
-            setStatusBarRestricted(false);
-            hideSurfaceControlMirrorCurtain();
-            setPhysicalScreensPowerMode(2);
-            setPhysicalTouchscreensEnabled(true);
-        } catch (Throwable t) {
-            logAction("CURTAIN_ERR", "deactivateMirrorCurtainAndGrab failed: " + t);
+    private static void deactivateMirrorCurtainAndGrab(boolean restoreScreenPower) {
+        synchronized (sMirrorStateLock) {
+            try {
+                boolean wasOledOff = sPhysicalOledToggledOff;
+                stopPhysicalTouchGrab();
+                setStatusBarRestricted(false);
+                hideSurfaceControlMirrorCurtain();
+                // NEVER blast POWER_MODE_NORMAL or FORCE_ON when Android is sleeping/dozing!
+                if (restoreScreenPower && wasOledOff && isDeviceInteractive()) {
+                    setPhysicalScreensPowerMode(2);
+                }
+                if (restoreScreenPower && sPhysicalTouchDisabled) {
+                    setPhysicalTouchscreensEnabled(true);
+                }
+            } catch (Throwable t) {
+                logAction("CURTAIN_ERR", "deactivateMirrorCurtainAndGrab failed: " + t);
+            }
         }
     }
 
@@ -1462,15 +1932,16 @@ public final class Fold8DeXDaemon {
 
     private static void restorePhoneBrightnessIfNeeded() {
         try {
-            deactivateMirrorCurtainAndGrab();
+            deactivateMirrorCurtainAndGrab(true);
             if (sDeviceStateOverridden) {
                 sDeviceStateOverridden = false;
-                runShell("cmd device_state state reset >/dev/null 2>&1");
+                runExec(3000, "cmd", "device_state", "state", "reset");
                 try { Thread.sleep(120); } catch (InterruptedException ignored) {}
             }
-            setPhysicalScreensPowerMode(2);
-            setPhysicalTouchscreensEnabled(true);
-            runShell("svc power stayon false >/dev/null 2>&1");
+            if (sPhysicalTouchDisabled) {
+                setPhysicalTouchscreensEnabled(true);
+            }
+            runExec(3000, "svc", "power", "stayon", "false");
         } catch (Throwable ignored) {}
     }
 
@@ -1521,33 +1992,30 @@ public final class Fold8DeXDaemon {
                 blitCurtainSurface(sc, panelW, panelH, cachedPng, false);
                 logAction("CURTAIN", "SurfaceControl curtain shown (" + panelW + "x" + panelH + ", rot=" + rot + ", cachedPng=" + (cachedPng != null) + ")");
 
-                SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
-                tx.setLayer(sc, 2000000000);
-                tx.setVisibility(sc, true);
-                try {
-                    tx.getClass().getMethod("setLayerStack", SurfaceControl.class, int.class).invoke(tx, sc, 0);
-                } catch (Throwable ignored) {}
-                try {
-                    // Mark as TRUSTED_OVERLAY so Android 12+ InputDispatcher never drops Mac UIBC touches
-                    // with "Untrusted touch due to occlusion by SamportMirrorCurtain/2000".
-                    // Shell (UID 2000) holds ACCESS_SURFACE_FLINGER + INTERNAL_SYSTEM_WINDOW.
-                    boolean trustedSet = false;
+                try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
+                    tx.setLayer(sc, 2000000000);
+                    tx.setVisibility(sc, true);
                     try {
-                        tx.getClass().getMethod("setTrustedOverlay", SurfaceControl.class, boolean.class).invoke(tx, sc, true);
-                        trustedSet = true;
-                    } catch (NoSuchMethodException ignored) {}
-                    if (!trustedSet) {
-                        // Android 15+ TrustedOverlay.ENABLED = 2
-                        tx.getClass().getMethod("setTrustedOverlay", SurfaceControl.class, int.class).invoke(tx, sc, 2);
+                        tx.getClass().getMethod("setLayerStack", SurfaceControl.class, int.class).invoke(tx, sc, 0);
+                    } catch (Throwable ignored) {}
+                    try {
+                        boolean trustedSet = false;
+                        try {
+                            tx.getClass().getMethod("setTrustedOverlay", SurfaceControl.class, boolean.class).invoke(tx, sc, true);
+                            trustedSet = true;
+                        } catch (NoSuchMethodException ignored) {}
+                        if (!trustedSet) {
+                            tx.getClass().getMethod("setTrustedOverlay", SurfaceControl.class, int.class).invoke(tx, sc, 2);
+                        }
+                    } catch (Throwable t) {
+                        System.err.println("[Fold8DeXDaemon] setTrustedOverlay warning: " + t);
                     }
-                } catch (Throwable t) {
-                    System.err.println("[Fold8DeXDaemon] setTrustedOverlay warning: " + t);
+                    try {
+                        // METADATA_SEC_INTERNAL_ONLY = 32 -> 1 (physical panel ONLY, 100% excluded from WFD mirror!)
+                        tx.getClass().getMethod("setMetadata", SurfaceControl.class, int.class, int.class).invoke(tx, sc, 32, 1);
+                    } catch (Throwable ignored) {}
+                    tx.apply();
                 }
-                try {
-                    // METADATA_SEC_INTERNAL_ONLY = 32 -> 1 (physical panel ONLY, 100% excluded from WFD mirror!)
-                    tx.getClass().getMethod("setMetadata", SurfaceControl.class, int.class, int.class).invoke(tx, sc, 32, 1);
-                } catch (Throwable ignored) {}
-                tx.apply();
 
                 if (cachedPng == null) {
                     // Request high-res real-logo + real-font curtain PNG from DeXBridgeService (takes ~40ms)
@@ -1657,8 +2125,8 @@ public final class Fold8DeXDaemon {
         sCurtainWidth = 0;
         sCurtainHeight = 0;
         if (sc != null) {
-            try {
-                new SurfaceControl.Transaction().reparent(sc, null).apply();
+            try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
+                tx.reparent(sc, null).apply();
             } catch (Throwable ignored) {}
             try {
                 sc.release();
@@ -1726,51 +2194,55 @@ public final class Fold8DeXDaemon {
                 Class<?> osCls = Class.forName("android.system.Os");
                 ioctlInt = osCls.getMethod("ioctlInt", FileDescriptor.class, int.class);
             } catch (Throwable t) {
-                logAction("INPUT_ERR", "Os.ioctlInt reflection failed: " + t);
+                logAction("INPUT_ERR", "Os.ioctlInt reflection failed — aborting grab to prevent ungrabbed pass-through: " + t);
+                sMirrorCurtainActive = false;
+                sTouchGrabGeneration = 0L;
+                return;
             }
 
             int grabbedTouchCount = 0;
             for (final TouchDeviceSpec spec : sPhysicalTouchDevices) {
+                FileInputStream fis = null;
                 try {
-                    final FileInputStream fis = new FileInputStream(spec.path);
-                    int ioctlRes = -1;
-                    if (ioctlInt != null) {
-                        Object r = ioctlInt.invoke(null, fis.getFD(), EVIOCGRAB);
-                        ioctlRes = (r instanceof Integer) ? (Integer) r : 0;
-                    }
+                    fis = new FileInputStream(spec.path);
+                    Object r = ioctlInt.invoke(null, fis.getFD(), EVIOCGRAB);
+                    int ioctlRes = (r instanceof Integer) ? (Integer) r : 0;
                     sGrabbedTouchStreams.add(fis);
                     grabbedTouchCount++;
                     logAction("INPUT_GRAB", "Grabbed touch " + spec.path + " (" + spec.name + ", max="
                             + spec.maxX + "x" + spec.maxY + ", ioctlRes=" + ioctlRes + ", gen=" + expectedGen + ")");
-                    Thread reader = new Thread(() -> readGrabbedTouchLoop(fis, spec, expectedGen),
+                    final FileInputStream finalFis = fis;
+                    Thread reader = new Thread(() -> readGrabbedTouchLoop(finalFis, spec, expectedGen),
                             "SamportTouchGrab-" + new File(spec.path).getName());
                     reader.setDaemon(true);
                     reader.start();
                 } catch (Throwable t) {
+                    if (fis != null) {
+                        try { fis.close(); } catch (Throwable ignored) {}
+                    }
                     logAction("INPUT_ERR", "Failed grabbing touch " + spec.path + ": " + t);
                 }
             }
 
-            // Also grab physical Power key (KEY_POWER = 0x74) while awake & unlocked so pressing Power
-            // toggles ONLY the physical phone OLED panel OFF/ON without locking Display 0 on Mac.
-            // If Android locks/dozes, SamportMirrorLifecycleWatcher immediately releases this grab so Power wakes Android normally!
             int grabbedPwrCount = 0;
             for (final String pwrPath : sPowerKeyDevices) {
+                FileInputStream fis = null;
                 try {
-                    final FileInputStream fis = new FileInputStream(pwrPath);
-                    int ioctlRes = -1;
-                    if (ioctlInt != null) {
-                        Object r = ioctlInt.invoke(null, fis.getFD(), EVIOCGRAB);
-                        ioctlRes = (r instanceof Integer) ? (Integer) r : 0;
-                    }
+                    fis = new FileInputStream(pwrPath);
+                    Object r = ioctlInt.invoke(null, fis.getFD(), EVIOCGRAB);
+                    int ioctlRes = (r instanceof Integer) ? (Integer) r : 0;
                     sGrabbedTouchStreams.add(fis);
                     grabbedPwrCount++;
                     logAction("INPUT_GRAB", "Grabbed power key " + pwrPath + " (ioctlRes=" + ioctlRes + ")");
-                    Thread pwrReader = new Thread(() -> readGrabbedPowerKeyLoop(fis, pwrPath, expectedGen),
+                    final FileInputStream finalFis = fis;
+                    Thread pwrReader = new Thread(() -> readGrabbedPowerKeyLoop(finalFis, pwrPath, expectedGen),
                             "SamportPwrGrab-" + new File(pwrPath).getName());
                     pwrReader.setDaemon(true);
                     pwrReader.start();
                 } catch (Throwable t) {
+                    if (fis != null) {
+                        try { fis.close(); } catch (Throwable ignored) {}
+                    }
                     logAction("INPUT_ERR", "Failed grabbing power key " + pwrPath + ": " + t);
                 }
             }
@@ -1805,7 +2277,7 @@ public final class Fold8DeXDaemon {
                             logAction("POWER", "Power key pressed while Android sleeping/locked (awake=" + awake
                                     + ", locked=" + locked + ") -> releasing curtain/grab & waking Android OS");
                             new Thread(() -> {
-                                deactivateMirrorCurtainAndGrab();
+                                deactivateMirrorCurtainAndGrab(false);
                                 wakeDeviceUp();
                             }, "SamportPowerWake").start();
                             return;
@@ -1859,6 +2331,8 @@ public final class Fold8DeXDaemon {
             slots[i] = new TouchSlotState();
         }
         int curSlot = 0;
+        boolean curSlotValid = true;
+        boolean sawMtEvent = false;
         boolean anyPressedOnBtn = false;
         try {
             while (sMirrorCurtainActive && sTouchGrabGeneration == expectedGen) {
@@ -1881,14 +2355,26 @@ public final class Fold8DeXDaemon {
 
                     if (type == 3) { // EV_ABS
                         if (code == 0x2f) { // ABS_MT_SLOT
+                            sawMtEvent = true;
                             if (val >= 0 && val < MAX_SLOTS) {
                                 curSlot = val;
+                                curSlotValid = true;
+                            } else {
+                                curSlotValid = false;
                             }
-                        } else if (code == 0x35 || code == 0x00) { // ABS_MT_POSITION_X or ABS_X
-                            slots[curSlot].curX = val;
-                        } else if (code == 0x36 || code == 0x01) { // ABS_MT_POSITION_Y or ABS_Y
-                            slots[curSlot].curY = val;
+                        } else if (code == 0x35) { // ABS_MT_POSITION_X
+                            sawMtEvent = true;
+                            if (curSlotValid) slots[curSlot].curX = val;
+                        } else if (code == 0x36) { // ABS_MT_POSITION_Y
+                            sawMtEvent = true;
+                            if (curSlotValid) slots[curSlot].curY = val;
+                        } else if (code == 0x00 && !sawMtEvent) { // Single-touch ABS_X fallback only on non-MT devices
+                            slots[0].curX = val;
+                        } else if (code == 0x01 && !sawMtEvent) { // Single-touch ABS_Y fallback only on non-MT devices
+                            slots[0].curY = val;
                         } else if (code == 0x39) { // ABS_MT_TRACKING_ID
+                            sawMtEvent = true;
+                            if (!curSlotValid) continue;
                             TouchSlotState st = slots[curSlot];
                             if (val >= 0) {
                                 st.active = true;
@@ -1897,7 +2383,6 @@ public final class Fold8DeXDaemon {
                                 st.downX = -1;
                                 st.downY = -1;
                                 st.downTimeMs = SystemClock.uptimeMillis();
-                                // Keep st.curX/st.curY across taps because evdev Protocol B omits unchanged axes
                             } else if (st.active) {
                                 st.active = false;
                                 if (!st.haveDownCoords && st.curX >= 0 && st.curY >= 0) {
@@ -1936,7 +2421,7 @@ public final class Fold8DeXDaemon {
                             anyPressedOnBtn = nowPressedBtn;
                             setCurtainDisconnectPressed(nowPressedBtn);
                         }
-                    } else if (type == 1 && code == 0x14a) { // EV_KEY BTN_TOUCH (single-touch fallback)
+                    } else if (type == 1 && code == 0x14a && !sawMtEvent) { // EV_KEY BTN_TOUCH (strictly non-MT fallback)
                         TouchSlotState st = slots[0];
                         if (val == 1 && !st.active) {
                             st.active = true;
@@ -2377,6 +2862,12 @@ public final class Fold8DeXDaemon {
                         downTime, downTime + i, steps[i][0], 1, props, coords,
                         0, steps[i][1], 1.0f, 1.0f, 0, 0, source, flags
                 );
+                if (sMotionEventSetActionButtonMethod != null
+                        && (steps[i][0] == MotionEvent.ACTION_BUTTON_PRESS || steps[i][0] == MotionEvent.ACTION_BUTTON_RELEASE)) {
+                    try {
+                        sMotionEventSetActionButtonMethod.invoke(ev, MotionEvent.BUTTON_SECONDARY);
+                    } catch (Throwable ignored) {}
+                }
                 if (sKeyEventSetDisplayIdMethod != null) {
                     sKeyEventSetDisplayIdMethod.invoke(ev, displayId);
                 }
@@ -2687,16 +3178,18 @@ public final class Fold8DeXDaemon {
         if (musicActive && (nowMs - sLastMediaShellPollTime) >= 12000L) {
             sLastMediaShellPollTime = nowMs;
             try {
-                String mediaOut = runShell("dumpsys media_session | grep -E 'description=' | head -n 2");
-                int descIdx = mediaOut.indexOf("description=");
-                if (descIdx >= 0) {
-                    String sub = mediaOut.substring(descIdx + "description=".length()).trim();
-                    String[] parts = sub.split(",");
+                String mediaOut = runShellMultiline("dumpsys media_session 2>/dev/null | grep 'description='");
+                for (String line : mediaOut.split("\n")) {
+                    int descIdx = line.indexOf("description=");
+                    if (descIdx < 0) continue;
+                    String sub = line.substring(descIdx + "description=".length()).trim();
+                    String[] parts = sub.split(",", 3);
                     String title = (parts.length >= 1) ? parts[0].trim() : "";
                     String artist = (parts.length >= 2) ? parts[1].trim() : "";
                     if (!title.isEmpty() && !"null".equalsIgnoreCase(title)) {
                         sMediaTitle = title;
                         sMediaArtist = (!"null".equalsIgnoreCase(artist)) ? artist : "";
+                        break;
                     }
                 }
             } catch (Throwable ignored) {}
@@ -2725,6 +3218,26 @@ public final class Fold8DeXDaemon {
         }, "SamportDndToggle").start();
     }
 
+    private static void restoreFindMyPhoneVolumesIfNeeded() {
+        if (sSavedRingVolume >= 0) {
+            int rVol = sSavedRingVolume;
+            sSavedRingVolume = -1;
+            if (sAudioService != null) {
+                try {
+                    Method setVol = sAudioService.getClass().getMethod("setStreamVolume", int.class, int.class, int.class, String.class);
+                    setVol.invoke(sAudioService, 2, rVol, 0, "com.android.shell");
+                } catch (Throwable ignored) {
+                    runExec(3000, "cmd", "media_session", "volume", "--stream", "2", "--set", String.valueOf(rVol));
+                }
+            } else {
+                runExec(3000, "cmd", "media_session", "volume", "--stream", "2", "--set", String.valueOf(rVol));
+            }
+        }
+        if (sActiveWfdMode < 0) {
+            restoreOriginalMusicVolumeIfNeeded();
+        }
+    }
+
     private static void triggerFindMyPhoneRing(boolean startRing) {
         if (!startRing) {
             sIsRingingFindPhone = false;
@@ -2733,15 +3246,27 @@ public final class Fold8DeXDaemon {
         if (sIsRingingFindPhone) return;
         sIsRingingFindPhone = true;
         new Thread(() -> {
-            saveOriginalMusicVolumeIfNeeded();
-            runShell("cmd media_session volume --stream 3 --set 15 >/dev/null 2>&1; cmd media_session volume --stream 2 --set 15 >/dev/null 2>&1");
-            for (int i = 0; i < 6 && sIsRingingFindPhone; i++) {
-                runShell("input keyevent 224; cmd vibrator_manager synced -d 800 oneshot 800 255 >/dev/null 2>&1; "
-                        + "am start -a android.intent.action.VIEW -d \"content://settings/system/ringtone\" >/dev/null 2>&1 || "
-                        + "cmd notification post -S bigtext -t \"Samport Find My Fold8\" \"samport_ring\" \"Đang đổ chuông tìm điện thoại từ máy tính!\" >/dev/null 2>&1");
-                try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+            try {
+                saveOriginalMusicVolumeIfNeeded();
+                if (sSavedRingVolume < 0 && sAudioService != null) {
+                    try {
+                        Method getVol = sAudioService.getClass().getMethod("getStreamVolume", int.class);
+                        Object v = getVol.invoke(sAudioService, 2); // STREAM_RING = 2
+                        if (v instanceof Integer) sSavedRingVolume = (Integer) v;
+                    } catch (Throwable ignored) {}
+                }
+                runExec(3000, "cmd", "media_session", "volume", "--stream", "3", "--set", "15");
+                runExec(3000, "cmd", "media_session", "volume", "--stream", "2", "--set", "15");
+                for (int i = 0; i < 6 && sIsRingingFindPhone; i++) {
+                    runExec(2000, "input", "keyevent", "224");
+                    runExec(3000, "cmd", "vibrator_manager", "synced", "-d", "800", "oneshot", "800", "255");
+                    runExec(3000, "am", "start", "-a", "android.intent.action.VIEW", "-d", "content://settings/system/ringtone");
+                    try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+                }
+            } finally {
+                sIsRingingFindPhone = false;
+                restoreFindMyPhoneVolumesIfNeeded();
             }
-            sIsRingingFindPhone = false;
         }, "SamportFindPhoneThread").start();
     }
 
@@ -2750,11 +3275,28 @@ public final class Fold8DeXDaemon {
             if ("ANSWER_SPEAKER".equals(action)) {
                 runShell("cmd telecom accept-ringing-call >/dev/null 2>&1 || input keyevent 5");
                 try { Thread.sleep(450); } catch (InterruptedException ignored) {}
+                boolean speakerSet = false;
                 if (sAudioService != null) {
-                    try {
-                        Method setSpeaker = sAudioService.getClass().getMethod("setSpeakerphoneOn", boolean.class);
-                        setSpeaker.invoke(sAudioService, true);
-                    } catch (Throwable ignored) {}
+                    for (Method m : sAudioService.getClass().getMethods()) {
+                        if (!"setSpeakerphoneOn".equals(m.getName())) continue;
+                        try {
+                            Class<?>[] pts = m.getParameterTypes();
+                            Object[] args = new Object[pts.length];
+                            for (int i = 0; i < pts.length; i++) {
+                                if (pts[i] == boolean.class) args[i] = true;
+                                else if (IBinder.class.isAssignableFrom(pts[i])) args[i] = sAudioBinderToken;
+                                else if (pts[i] == String.class) args[i] = "com.android.shell";
+                                else if (pts[i] == int.class) args[i] = 0;
+                                else args[i] = null;
+                            }
+                            m.invoke(sAudioService, args);
+                            speakerSet = true;
+                            break;
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                if (!speakerSet) {
+                    runExec(3000, "cmd", "telecom", "set-audio-route", "SPEAKER");
                 }
             } else if ("REJECT".equals(action)) {
                 runShell("cmd telecom end-call >/dev/null 2>&1 || input keyevent 6");
@@ -2767,15 +3309,14 @@ public final class Fold8DeXDaemon {
                     String smsText = isVi
                             ? "Tôi đang bận, tôi sẽ gọi lại cho bạn sau nhé!"
                             : "I'm busy right now. I'll call you back shortly.";
-                    runShell("am start -a android.intent.action.SENDTO -d \"smsto:" + cleanNum
-                            + "\" --es sms_body \"" + smsText + "\" >/dev/null 2>&1");
+                    runExec(4000, "am", "start", "-a", "android.intent.action.SENDTO",
+                            "-d", "smsto:" + cleanNum, "--es", "sms_body", smsText);
                 }
             }
         }, "SamportCallAction").start();
     }
 
     private static String detectActivePhoneUrl() {
-        // Zero-fork clipboard URL extraction (avoids heavy `dumpsys activity` forks & broken-pipe stderr noise)
         String clip = getClipboardText();
         if (clip != null && !clip.isEmpty()) {
             Matcher m = URL_EXTRACT_PATTERN.matcher(clip);
@@ -2787,52 +3328,73 @@ public final class Fold8DeXDaemon {
     }
 
     private static byte[] captureDisplayPngBytes(int displayId) {
-        try {
-            runShell("rm -f /data/local/tmp/samport_sc*.png; /system/bin/screencap -a -p /data/local/tmp/samport_sc.png >/dev/null 2>&1 || /system/bin/screencap -p /data/local/tmp/samport_sc.png >/dev/null 2>&1");
+        synchronized (sScreencapLock) {
+            String prefix = "samport_sc_" + System.currentTimeMillis() + "_";
+            String basePath = "/data/local/tmp/" + prefix + ".png";
             File tmpDir = new File("/data/local/tmp");
-            File[] files = tmpDir.listFiles();
-            File bestFile = null;
-            long bestSize = 0L;
-            if (files != null) {
-                for (File f : files) {
-                    String name = f.getName();
-                    if (name.startsWith("samport_sc") && name.endsWith(".png") && f.isFile()) {
-                        long len = f.length();
-                        if (len > bestSize) {
-                            bestSize = len;
-                            bestFile = f;
+            try {
+                File targetFile = null;
+                if (displayId > 0) {
+                    // Capture all displays and match the exact displayId file (screencap -a writes <base>_<id>.png)
+                    runExec(8000, "/system/bin/screencap", "-a", "-p", basePath);
+                    File[] files = tmpDir.listFiles();
+                    if (files != null) {
+                        for (File f : files) {
+                            String name = f.getName();
+                            if (!name.startsWith(prefix) || !name.endsWith(".png") || !f.isFile() || f.length() <= 64) continue;
+                            if (name.contains("_" + displayId + ".png") || name.contains("-" + displayId + ".png")) {
+                                targetFile = f;
+                                break;
+                            }
+                        }
+                        // Fallback if suffix uses virtual display index instead of logical displayId
+                        if (targetFile == null) {
+                            for (File f : files) {
+                                String name = f.getName();
+                                if (name.startsWith(prefix) && name.endsWith(".png") && !name.equals(prefix + ".png")
+                                        && !name.endsWith("_0.png") && f.isFile() && f.length() > 64) {
+                                    targetFile = f;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (targetFile == null) {
+                    runExec(8000, "/system/bin/screencap", "-p", basePath);
+                    File single = new File(basePath);
+                    if (single.exists() && single.length() > 64) {
+                        targetFile = single;
+                    }
+                }
+                if (targetFile != null && targetFile.length() > 64) {
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream((int) targetFile.length());
+                    try (FileInputStream fis = new FileInputStream(targetFile)) {
+                        byte[] buf = new byte[65536];
+                        int r;
+                        while ((r = fis.read(buf)) >= 0) {
+                            bos.write(buf, 0, r);
+                        }
+                    }
+                    byte[] out = bos.toByteArray();
+                    if (out.length > 64 && out[0] == (byte) 0x89 && out[1] == (byte) 0x50) {
+                        return out;
+                    }
+                }
+            } catch (Throwable t) {
+                t.printStackTrace();
+            } finally {
+                File[] files = tmpDir.listFiles();
+                if (files != null) {
+                    for (File f : files) {
+                        if (f.getName().startsWith(prefix) && f.getName().endsWith(".png")) {
+                            try { f.delete(); } catch (Throwable ignored) {}
                         }
                     }
                 }
             }
-            if (bestFile == null) {
-                runShell("/system/bin/screencap -p /data/local/tmp/samport_sc.png >/dev/null 2>&1");
-                File single = new File("/data/local/tmp/samport_sc.png");
-                if (single.exists() && single.length() > 64) {
-                    bestFile = single;
-                    bestSize = single.length();
-                }
-            }
-            if (bestFile != null && bestSize > 64) {
-                ByteArrayOutputStream bos = new ByteArrayOutputStream((int) bestSize);
-                try (FileInputStream fis = new FileInputStream(bestFile)) {
-                    byte[] buf = new byte[65536];
-                    int r;
-                    while ((r = fis.read(buf)) >= 0) {
-                        bos.write(buf, 0, r);
-                    }
-                }
-                runShell("rm -f /data/local/tmp/samport_sc*.png");
-                byte[] out = bos.toByteArray();
-                if (out.length > 64 && out[0] == (byte) 0x89 && out[1] == (byte) 0x50) {
-                    return out;
-                }
-            }
-            runShell("rm -f /data/local/tmp/samport_sc*.png");
-        } catch (Throwable t) {
-            t.printStackTrace();
+            return null;
         }
-        return null;
     }
 
     private static byte[] readLatestPhoneImageBytes() {
@@ -2893,9 +3455,10 @@ public final class Fold8DeXDaemon {
                 fos2.flush();
             }
             final String absPath = dest.getAbsolutePath();
+            final String destUri = android.net.Uri.fromFile(dest).toString();
             new Thread(() -> {
-                runShell("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d \"file://" + absPath + "\" >/dev/null 2>&1");
-                runShell("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d \"file:///sdcard/Download/Samport_Clipboard.png\" >/dev/null 2>&1");
+                runExec(4000, "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", destUri);
+                runExec(4000, "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", "file:///sdcard/Download/Samport_Clipboard.png");
             }).start();
             return absPath;
         } catch (Throwable t) {
@@ -2986,7 +3549,56 @@ public final class Fold8DeXDaemon {
      * - Whenever Android is awake & unlocked again: raises the curtain & input isolation,
      *   and automatically resizes the curtain if the user folds/unfolds Display 0 mid-session.
      */
+    private static boolean hasActiveWifiDisplay() {
+        try {
+            if (sDisplayManagerGlobal != null && sGetDisplayIdsMethod != null && sGetDisplayInfoMethod != null) {
+                int[] ids = (int[]) sGetDisplayIdsMethod.invoke(sDisplayManagerGlobal);
+                if (ids != null) {
+                    for (int id : ids) {
+                        if (id > 0) {
+                            Object info = sGetDisplayInfoMethod.invoke(sDisplayManagerGlobal, id);
+                            if (info != null) {
+                                int type = info.getClass().getField("type").getInt(info);
+                                if (type == 3) return true; // Display.TYPE_WIFI = 3
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static void startWfdDisconnectWatchdog(final long expectedGen) {
+        Thread t = new Thread(() -> {
+            // Grace period for WFD display to come up
+            try { Thread.sleep(10000); } catch (InterruptedException ignored) {}
+            boolean everSeen = false;
+            int missingTicks = 0;
+            while (sWfdSessionGeneration == expectedGen && sActiveWfdMode >= 0) {
+                if (hasActiveWifiDisplay()) {
+                    everSeen = true;
+                    missingTicks = 0;
+                } else {
+                    missingTicks++;
+                    if ((everSeen && missingTicks >= 3) || (!everSeen && missingTicks >= 15)) {
+                        logAction("WATCHDOG", "WFD display gone (everSeen=" + everSeen + ", gen=" + expectedGen + ") -> auto-stopping session");
+                        String res = stopWfdSessionInternal(expectedGen, "WFD_WATCHDOG_GONE");
+                        if (!"OK:STALE_IGNORED".equals(res)) {
+                            sendLocalApkUdp("PHONE_CURTAIN_STOPPED");
+                        }
+                        return;
+                    }
+                }
+                try { Thread.sleep(2000); } catch (InterruptedException ignored) {}
+            }
+        }, "SamportWfdWatchdog-" + expectedGen);
+        t.setDaemon(true);
+        t.start();
+    }
+
     private static void startMirrorLifecycleWatcher(final long expectedGen) {
+        startWfdDisconnectWatchdog(expectedGen);
         Thread t = new Thread(() -> {
             logAction("MIRROR_STATE", "Started continuous Mirror lifecycle watcher (gen=" + expectedGen + ")");
             boolean lastDeferred = !sMirrorCurtainActive;
@@ -3000,8 +3612,9 @@ public final class Fold8DeXDaemon {
                     if (sMirrorCurtainActive || sCurtainSurfaceControl != null || !lastDeferred) {
                         lastDeferred = true;
                         logAction("MIRROR_STATE", "Android sleeping/locked (awake=" + awake + ", locked=" + locked
-                                + ", gen=" + expectedGen + ") -> releasing curtain & EVIOCGRAB for native wake/unlock");
-                        deactivateMirrorCurtainAndGrab();
+                                + ", gen=" + expectedGen + ") -> releasing curtain & EVIOCGRAB without waking OLED");
+                        // Pass restoreScreenPower=false so we NEVER power ON OLED while Android is sleeping!
+                        deactivateMirrorCurtainAndGrab(false);
                     }
                 } else {
                     if (!sMirrorCurtainActive || sCurtainSurfaceControl == null) {
@@ -3013,9 +3626,16 @@ public final class Fold8DeXDaemon {
                         // Detect fold / unfold panel dimension changes while Mirror curtain is active
                         int[] dims = getCurrentPanelDimensions();
                         if (dims[0] > 0 && dims[1] > 0 && (dims[0] != sCurtainWidth || dims[1] != sCurtainHeight)) {
-                            logAction("CURTAIN", "Display 0 panel size changed (" + sCurtainWidth + "x" + sCurtainHeight
-                                    + " -> " + dims[0] + "x" + dims[1] + ") -> resizing curtain");
-                            showSurfaceControlMirrorCurtain();
+                            synchronized (sMirrorStateLock) {
+                                if (sWfdSessionGeneration != expectedGen || sActiveWfdMode != 0 || !sMirrorCurtainActive) {
+                                    return;
+                                }
+                                // Reset sPhysicalOledToggledOff because fold/unfold natively wakes the newly active panel
+                                sPhysicalOledToggledOff = false;
+                                logAction("CURTAIN", "Display 0 panel size changed (" + sCurtainWidth + "x" + sCurtainHeight
+                                        + " -> " + dims[0] + "x" + dims[1] + ") -> resizing curtain");
+                                showSurfaceControlMirrorCurtain();
+                            }
                         }
                     }
                 }
@@ -3038,6 +3658,11 @@ public final class Fold8DeXDaemon {
                         sRemoteReady = "1".equals(line.substring("ready=".length()).trim()) ? 1 : 0;
                     } else if (line.startsWith("mode=")) {
                         sPreferredWfdMode = "0".equals(line.substring("mode=".length()).trim()) ? 0 : 2;
+                    } else if (line.startsWith("paired_ip=")) {
+                        String ip = line.substring("paired_ip=".length()).trim();
+                        if (SamportCrypto.isValidIPv4(ip)) {
+                            sPairedDesktopIP = ip;
+                        }
                     }
                 }
             }
@@ -3047,7 +3672,8 @@ public final class Fold8DeXDaemon {
     private static void savePersistedRemoteConfig() {
         try {
             File f = new File("/data/local/tmp/samport_state.conf");
-            String content = "ready=" + sRemoteReady + "\nmode=" + sPreferredWfdMode + "\n";
+            String content = "ready=" + sRemoteReady + "\nmode=" + sPreferredWfdMode
+                    + "\npaired_ip=" + (sPairedDesktopIP != null ? sPairedDesktopIP : "") + "\n";
             try (FileOutputStream fos = new FileOutputStream(f)) {
                 fos.write(content.getBytes(StandardCharsets.UTF_8));
                 fos.flush();
@@ -3110,41 +3736,121 @@ public final class Fold8DeXDaemon {
         return new byte[0];
     }
 
-    private static String runShellMultiline(String command) {
-        StringBuilder sb = new StringBuilder();
+    /**
+     * Safe direct process execution (argv array, NEVER invokes /system/bin/sh -c) with mandatory timeout.
+     */
+    private static String runExec(long timeoutMs, String... argv) {
+        final StringBuilder sb = new StringBuilder();
+        Process p = null;
         try {
-            Process p = new ProcessBuilder("/system/bin/sh", "-c", command)
+            p = new ProcessBuilder(argv)
                     .redirectErrorStream(true)
                     .start();
-            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    if (sb.length() > 0) sb.append('\n');
-                    sb.append(line);
-                }
+            final Process procRef = p;
+            Thread reader = new Thread(() -> {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(procRef.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        synchronized (sb) {
+                            if (sb.length() > 0) sb.append(' ');
+                            sb.append(line.trim());
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }, "SamportExecReader");
+            reader.setDaemon(true);
+            reader.start();
+            boolean finished = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+            if (!finished) {
+                p.destroyForcibly();
             }
-            p.waitFor();
-        } catch (Throwable ignored) {}
-        return sb.toString();
+            reader.join(500);
+        } catch (Throwable t) {
+            synchronized (sb) {
+                sb.append("EXC:").append(t.getMessage());
+            }
+        } finally {
+            if (p != null) {
+                try { p.destroy(); } catch (Throwable ignored) {}
+            }
+        }
+        synchronized (sb) {
+            return sb.toString();
+        }
+    }
+
+    private static String runShellMultiline(String command) {
+        final StringBuilder sb = new StringBuilder();
+        Process p = null;
+        try {
+            p = new ProcessBuilder("/system/bin/sh", "-c", command)
+                    .redirectErrorStream(true)
+                    .start();
+            final Process procRef = p;
+            Thread reader = new Thread(() -> {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(procRef.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        synchronized (sb) {
+                            if (sb.length() > 0) sb.append('\n');
+                            sb.append(line);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }, "SamportShellMlReader");
+            reader.setDaemon(true);
+            reader.start();
+            if (!p.waitFor(6000, TimeUnit.MILLISECONDS)) {
+                p.destroyForcibly();
+            }
+            reader.join(500);
+        } catch (Throwable ignored) {
+        } finally {
+            if (p != null) {
+                try { p.destroy(); } catch (Throwable ignored) {}
+            }
+        }
+        synchronized (sb) {
+            return sb.toString();
+        }
     }
 
     private static String runShell(String command) {
-        StringBuilder sb = new StringBuilder();
+        final StringBuilder sb = new StringBuilder();
+        Process p = null;
         try {
-            Process p = new ProcessBuilder("/system/bin/sh", "-c", command)
+            p = new ProcessBuilder("/system/bin/sh", "-c", command)
                     .redirectErrorStream(true)
                     .start();
-            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    if (sb.length() > 0) sb.append(' ');
-                    sb.append(line.trim());
-                }
+            final Process procRef = p;
+            Thread reader = new Thread(() -> {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(procRef.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        synchronized (sb) {
+                            if (sb.length() > 0) sb.append(' ');
+                            sb.append(line.trim());
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }, "SamportShellReader");
+            reader.setDaemon(true);
+            reader.start();
+            if (!p.waitFor(6000, TimeUnit.MILLISECONDS)) {
+                p.destroyForcibly();
             }
-            p.waitFor();
+            reader.join(500);
         } catch (Throwable t) {
-            sb.append("EXC:").append(t.getMessage());
+            synchronized (sb) {
+                sb.append("EXC:").append(t.getMessage());
+            }
+        } finally {
+            if (p != null) {
+                try { p.destroy(); } catch (Throwable ignored) {}
+            }
         }
-        return sb.toString();
+        synchronized (sb) {
+            return sb.toString();
+        }
     }
 }
